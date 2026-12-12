@@ -72,6 +72,13 @@ impl TextInput {
         &self.value
     }
 
+    pub fn set_value(&mut self, value: String, cx: &mut Context<Self>) {
+        self.cursor = value.chars().count();
+        self.value = value;
+        self.selection_anchor = None;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.value.clear();
         self.cursor = 0;

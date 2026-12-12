@@ -1,31 +1,33 @@
 use gpui::{BoxShadow, Hsla, Rgba, point, px, rgb, rgba};
 
-// Loom Light Theme (Default) — Warm Editorial White + Terracotta (#EE7D52) & Peach (#FFE3CC)
+// Loom Light Theme (Default) — Pure Crisp White + Neutral Grays + Peach/Terracotta Accent (#EE7D52)
 pub const BG_WHITE: u32 = 0xFFFFFF;
-pub const BG_ALABASTER: u32 = 0xFAF8F5;
-pub const BG_SUBTLE: u32 = 0xF4F0EB;
-pub const BG_HOVER: u32 = 0xEDE7E0;
+pub const BG_ALABASTER: u32 = 0xF7F7F9;
+pub const BG_SUBTLE: u32 = 0xF1F1F4;
+pub const BG_HOVER: u32 = 0xE8E8EE;
 
-pub const BORDER_SUBTLE: u32 = 0xEBE6DF;
-pub const BORDER_DEFAULT: u32 = 0xE2DBD3;
-pub const BORDER_STRONG: u32 = 0xCFC6BC;
+pub const BORDER_SUBTLE: u32 = 0xECECF0;
+pub const BORDER_DEFAULT: u32 = 0xDFDFE6;
+pub const BORDER_STRONG: u32 = 0xCCCCD6;
 
 pub const BRAND_PRIMARY: u32 = 0xEE7D52;
 pub const BRAND_HOVER: u32 = 0xDF6A3E;
 #[allow(dead_code)]
 pub const BRAND_PEACH: u32 = 0xFFE3CC;
-pub const BRAND_TINT: u32 = 0xFFF4EC;
+pub const BRAND_TINT: u32 = 0xFFF3EC;
 
-pub const TEXT_PRIMARY: u32 = 0x181512;
-pub const TEXT_SECONDARY: u32 = 0x57534E;
-pub const TEXT_MUTED: u32 = 0x8C857E;
+pub const TEXT_PRIMARY: u32 = 0x111114;
+pub const TEXT_SECONDARY: u32 = 0x55555E;
+pub const TEXT_MUTED: u32 = 0x8A8A96;
 pub const TEXT_ON_BRAND: u32 = 0xFFFFFF;
 
 pub const DANGER: u32 = 0xDC2626;
 pub const DANGER_BG: u32 = 0xFEF2F2;
 pub const DANGER_BORDER: u32 = 0xFECACA;
 
+#[allow(dead_code)]
 pub const SUCCESS: u32 = 0x16A34A;
+#[allow(dead_code)]
 pub const SUCCESS_BG: u32 = 0xF0FDF4;
 
 pub const DISCORD_BG: u32 = 0x5865F2;

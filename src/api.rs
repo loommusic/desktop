@@ -8,6 +8,14 @@ use std::time::Duration;
 
 pub const DEFAULT_API_URL: &str = "https://api.nordicproject.tech/api/v1";
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UserPreferences {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(rename = "audioQuality", default)]
+    pub audio_quality: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     pub id: String,
@@ -17,6 +25,12 @@ pub struct UserProfile {
     pub display_name: Option<String>,
     #[serde(rename = "avatarUrl")]
     pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(rename = "isPublic", default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub preferences: Option<UserPreferences>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,7 +201,796 @@ pub fn logout_remote(token: &str) {
     clear_session();
 }
 
-fn open_system_browser(url: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiTrack {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    #[serde(rename = "durationMs", default)]
+    pub duration_ms: u64,
+    #[serde(rename = "coverUrl")]
+    pub cover_url: Option<String>,
+}
+
+impl ApiTrack {
+    pub fn artist_line(&self) -> String {
+        if self.artists.is_empty() {
+            "Unknown artist".to_string()
+        } else {
+            self.artists.join(", ")
+        }
+    }
+
+    pub fn formatted_duration(&self) -> String {
+        format_ms(self.duration_ms)
+    }
+}
+
+pub fn format_ms(ms: u64) -> String {
+    let total_sec = ms / 1000;
+    let min = total_sec / 60;
+    let sec = total_sec % 60;
+    format!("{min:02}:{sec:02}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiPlaylist {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(rename = "coverUrl")]
+    pub cover_url: Option<String>,
+    #[serde(rename = "isPublic", default)]
+    pub is_public: bool,
+    #[serde(rename = "shareSlug", default)]
+    pub share_slug: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiLike {
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiLyricSyllable {
+    pub text: String,
+    #[serde(rename = "startMs")]
+    pub start_ms: u64,
+    #[serde(rename = "endMs")]
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiLyricWord {
+    pub text: String,
+    #[serde(rename = "startMs")]
+    pub start_ms: u64,
+    #[serde(rename = "endMs")]
+    pub end_ms: u64,
+    #[serde(default)]
+    pub syllables: Vec<ApiLyricSyllable>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiLyricLine {
+    pub text: String,
+    #[serde(rename = "startMs")]
+    pub start_ms: u64,
+    #[serde(rename = "endMs")]
+    pub end_ms: Option<u64>,
+    #[serde(rename = "isInstrumental", default)]
+    pub is_instrumental: bool,
+    #[serde(default)]
+    pub words: Vec<ApiLyricWord>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiLyrics {
+    #[allow(dead_code)]
+    #[serde(rename = "syncType", default)]
+    pub sync_type: String,
+    #[serde(rename = "offsetMs", default)]
+    pub offset_ms: i64,
+    #[serde(rename = "plainText")]
+    pub plain_text: Option<String>,
+    #[serde(rename = "syncedLines", default)]
+    pub synced_lines: Vec<ApiLyricLine>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    tracks: Vec<ApiTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistsResponse {
+    #[serde(default)]
+    playlists: Vec<ApiPlaylist>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistCreateResponse {
+    playlist: ApiPlaylist,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiPlaylistItem {
+    pub id: String,
+    pub track: ApiTrack,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaylistDetailResponse {
+    playlist: ApiPlaylist,
+    #[serde(default)]
+    items: Vec<ApiPlaylistItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LikesResponse {
+    #[serde(default)]
+    likes: Vec<ApiLike>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryItemWrapper {
+    track: ApiTrack,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryResponse {
+    #[serde(default)]
+    history: Vec<HistoryItemWrapper>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LyricsResponse {
+    lyrics: ApiLyrics,
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn search_tracks(token: &str, query: &str) -> Result<Vec<ApiTrack>, String> {
+    let q = url_encode_query(query.trim());
+    let url = format!("{DEFAULT_API_URL}/search?q={q}&limit=20");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Search failed."));
+    }
+    let parsed: SearchResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid search response.".to_string())?;
+    Ok(parsed.tracks)
+}
+
+pub fn fetch_playlists(token: &str) -> Result<Vec<ApiPlaylist>, String> {
+    let url = format!("{DEFAULT_API_URL}/playlists");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load playlists."));
+    }
+    let parsed: PlaylistsResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid playlists response.".to_string())?;
+    Ok(parsed.playlists)
+}
+
+pub fn create_playlist(token: &str, name: &str) -> Result<ApiPlaylist, String> {
+    let url = format!("{DEFAULT_API_URL}/playlists");
+    let body = serde_json::json!({ "name": name.trim(), "isPublic": true });
+    let mut res = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to create playlist."));
+    }
+    let parsed: PlaylistCreateResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid playlist response.".to_string())?;
+    Ok(parsed.playlist)
+}
+
+pub fn fetch_playlist_detail(
+    token: &str,
+    playlist_id: &str,
+) -> Result<(ApiPlaylist, Vec<ApiPlaylistItem>), String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load playlist."));
+    }
+    let parsed: PlaylistDetailResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid playlist detail.".to_string())?;
+    Ok((parsed.playlist, parsed.items))
+}
+
+pub fn add_track_to_playlist(
+    token: &str,
+    playlist_id: &str,
+    track_id: &str,
+) -> Result<(), String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}/tracks");
+    let body = serde_json::json!({ "trackIds": [track_id] });
+    let mut res = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to add track."));
+    }
+    Ok(())
+}
+
+pub fn remove_track_from_playlist(
+    token: &str,
+    playlist_id: &str,
+    item_id: &str,
+) -> Result<(), String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}/tracks/{item_id}");
+    let mut res = agent()
+        .delete(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to remove track."));
+    }
+    Ok(())
+}
+
+pub fn delete_playlist(token: &str, playlist_id: &str) -> Result<(), String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}");
+    let mut res = agent()
+        .delete(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to delete playlist."));
+    }
+    Ok(())
+}
+
+pub fn toggle_playlist_public(
+    token: &str,
+    playlist_id: &str,
+    is_public: bool,
+) -> Result<ApiPlaylist, String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}");
+    let body = serde_json::json!({ "isPublic": is_public });
+    let mut res = agent()
+        .patch(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to update playlist."));
+    }
+    let parsed: PlaylistCreateResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid playlist response.".to_string())?;
+    Ok(parsed.playlist)
+}
+
+pub fn fetch_likes(token: &str) -> Result<Vec<ApiLike>, String> {
+    let url = format!("{DEFAULT_API_URL}/me/likes?type=track");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load likes."));
+    }
+    let parsed: LikesResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid likes response.".to_string())?;
+    Ok(parsed.likes)
+}
+
+pub fn like_track(token: &str, track: &ApiTrack) -> Result<(), String> {
+    let url = format!("{DEFAULT_API_URL}/me/likes");
+    let body = serde_json::json!({
+        "type": "track",
+        "targetId": track.id,
+        "metadata": {
+            "title": track.title,
+            "artists": track.artists,
+            "album": track.album,
+            "durationMs": track.duration_ms,
+            "coverUrl": track.cover_url,
+        }
+    });
+    let mut res = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to like track."));
+    }
+    Ok(())
+}
+
+pub fn unlike_track(token: &str, track_id: &str) -> Result<(), String> {
+    let url = format!("{DEFAULT_API_URL}/me/likes/track/{track_id}");
+    let mut res = agent()
+        .delete(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to unlike track."));
+    }
+    Ok(())
+}
+
+pub fn fetch_history(token: &str) -> Result<Vec<ApiTrack>, String> {
+    let url = format!("{DEFAULT_API_URL}/me/history?limit=20");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load history."));
+    }
+    let parsed: HistoryResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid history response.".to_string())?;
+    Ok(parsed.history.into_iter().map(|h| h.track).collect())
+}
+
+pub fn fetch_lyrics(token: &str, track_id: &str) -> Result<ApiLyrics, String> {
+    let url = format!("{DEFAULT_API_URL}/lyrics/{track_id}");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Lyrics unavailable."));
+    }
+    let parsed: LyricsResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid lyrics response.".to_string())?;
+    Ok(parsed.lyrics)
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiWrappedTopTrack {
+    #[serde(rename = "trackId")]
+    pub track_id: String,
+    pub title: String,
+    #[serde(rename = "coverUrl")]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub plays: u64,
+    #[serde(default)]
+    pub ms: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiWrappedTopArtist {
+    pub name: String,
+    #[serde(default)]
+    pub plays: u64,
+    #[serde(default)]
+    pub ms: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiWrappedTopGenre {
+    pub genre: String,
+    #[serde(default)]
+    pub plays: u64,
+    #[serde(default)]
+    pub ms: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ApiWrapped {
+    #[serde(default)]
+    pub period: String,
+    #[serde(rename = "totalPlays", default)]
+    pub total_plays: u64,
+    #[serde(rename = "totalMinutes", default)]
+    pub total_minutes: u64,
+    #[serde(rename = "totalHours", default)]
+    pub total_hours: f64,
+    #[serde(rename = "skipRate", default)]
+    pub skip_rate: f64,
+    #[serde(rename = "activeDaysCount", default)]
+    pub active_days_count: u64,
+    #[serde(rename = "peakListeningHour")]
+    pub peak_listening_hour: Option<u32>,
+    #[serde(rename = "topTracks", default)]
+    pub top_tracks: Vec<ApiWrappedTopTrack>,
+    #[serde(rename = "topArtists", default)]
+    pub top_artists: Vec<ApiWrappedTopArtist>,
+    #[serde(rename = "topGenres", default)]
+    pub top_genres: Vec<ApiWrappedTopGenre>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WrappedResponse {
+    wrapped: ApiWrapped,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiImportJob {
+    pub id: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(rename = "totalTracks", default)]
+    pub total_tracks: u32,
+    #[serde(rename = "matchedTracks", default)]
+    pub matched_tracks: u32,
+    #[serde(rename = "failedTracks", default)]
+    pub failed_tracks: u32,
+    pub error: Option<String>,
+    #[serde(rename = "targetPlaylistId")]
+    pub target_playlist_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportJobResponse {
+    job: ApiImportJob,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiOAuthAccount {
+    pub provider: String,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthAccountsResponse {
+    #[serde(default)]
+    accounts: Vec<ApiOAuthAccount>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiConnectDevice {
+    #[serde(rename = "deviceId")]
+    pub device_id: String,
+    #[serde(rename = "deviceName")]
+    pub device_name: String,
+    #[serde(rename = "deviceType")]
+    pub device_type: String,
+    #[serde(rename = "isActive", default)]
+    pub is_active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectDevicesResponse {
+    #[serde(default)]
+    devices: Vec<ApiConnectDevice>,
+}
+
+pub fn fetch_recommendations(token: &str) -> Result<Vec<ApiTrack>, String> {
+    let url = format!("{DEFAULT_API_URL}/me/recommendations");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load recommendations."));
+    }
+    let parsed: SearchResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid recommendations response.".to_string())?;
+    Ok(parsed.tracks)
+}
+
+pub fn fetch_wrapped(token: &str, period: &str) -> Result<ApiWrapped, String> {
+    let url = format!("{DEFAULT_API_URL}/me/wrapped?period={period}");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load Wrapped."));
+    }
+    let parsed: WrappedResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid Wrapped response.".to_string())?;
+    Ok(parsed.wrapped)
+}
+
+pub fn record_history(token: &str, track: &ApiTrack, played_ms: u64) {
+    let url = format!("{DEFAULT_API_URL}/me/history");
+    let body = serde_json::json!({
+        "trackId": track.id,
+        "playedMs": played_ms,
+        "trackDurationMs": track.duration_ms,
+        "skipped": false,
+        "artists": track.artists,
+        "deviceType": "desktop",
+    });
+    let _ = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body);
+}
+
+pub fn update_me(
+    token: &str,
+    display_name: &str,
+    username: &str,
+    bio: &str,
+    is_public: bool,
+    audio_quality: &str,
+) -> Result<UserProfile, String> {
+    let url = format!("{DEFAULT_API_URL}/me");
+    let mut payload = serde_json::Map::new();
+    if !display_name.trim().is_empty() {
+        payload.insert("displayName".into(), serde_json::json!(display_name.trim()));
+    }
+    if !username.trim().is_empty() {
+        payload.insert("username".into(), serde_json::json!(username.trim()));
+    }
+    payload.insert("bio".into(), serde_json::json!(bio.trim()));
+    payload.insert("isPublic".into(), serde_json::json!(is_public));
+    payload.insert(
+        "preferences".into(),
+        serde_json::json!({ "audioQuality": audio_quality }),
+    );
+
+    let mut res = agent()
+        .patch(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&serde_json::Value::Object(payload))
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to update profile."));
+    }
+    let parsed: MeResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid profile response.".to_string())?;
+    Ok(parsed.user)
+}
+
+pub fn import_playlist(
+    token: &str,
+    source_url: &str,
+    custom_name: Option<&str>,
+) -> Result<ApiImportJob, String> {
+    let url = format!("{DEFAULT_API_URL}/import/playlist");
+    let mut body = serde_json::json!({ "url": source_url.trim() });
+    if let Some(name) = custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+        body["name"] = serde_json::json!(name);
+    }
+    let mut res = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Import failed."));
+    }
+    let parsed: ImportJobResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid import response.".to_string())?;
+    Ok(parsed.job)
+}
+
+pub fn fetch_import_job(token: &str, job_id: &str) -> Result<ApiImportJob, String> {
+    let url = format!("{DEFAULT_API_URL}/import/jobs/{job_id}");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to check import job."));
+    }
+    let parsed: ImportJobResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid job response.".to_string())?;
+    Ok(parsed.job)
+}
+
+pub fn fetch_oauth_accounts(token: &str) -> Result<Vec<ApiOAuthAccount>, String> {
+    let url = format!("{DEFAULT_API_URL}/auth/accounts");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load accounts."));
+    }
+    let parsed: OAuthAccountsResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid accounts response.".to_string())?;
+    Ok(parsed.accounts)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiResolvedStream {
+    pub url: String,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveStreamResponse {
+    stream: ApiResolvedStream,
+}
+
+pub fn resolve_track_stream(
+    token: &str,
+    track_id: &str,
+    quality: &str,
+) -> Result<ApiResolvedStream, String> {
+    let url = format!("{DEFAULT_API_URL}/tracks/{track_id}/resolve?quality={quality}");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "No server stream available."));
+    }
+    let parsed: ResolveStreamResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid stream response.".to_string())?;
+    Ok(parsed.stream)
+}
+
+pub fn fetch_connect_devices(token: &str) -> Result<Vec<ApiConnectDevice>, String> {
+    let url = format!("{DEFAULT_API_URL}/connect/devices");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to load devices."));
+    }
+    let parsed: ConnectDevicesResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid devices response.".to_string())?;
+    Ok(parsed.devices)
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn detect_image_format(bytes: &[u8]) -> gpui::ImageFormat {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        gpui::ImageFormat::Png
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        gpui::ImageFormat::Webp
+    } else if bytes.starts_with(b"GIF8") {
+        gpui::ImageFormat::Gif
+    } else {
+        gpui::ImageFormat::Jpeg
+    }
+}
+
+pub fn fetch_remote_image(url: &str) -> Result<(gpui::ImageFormat, Vec<u8>), String> {
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (_, b64) = rest
+            .split_once(";base64,")
+            .ok_or_else(|| "Unsupported data URL".to_string())?;
+        let bytes = decode_base64(b64).ok_or_else(|| "Invalid base64 image".to_string())?;
+        if bytes.len() < 12 {
+            return Err("Empty data URL image".to_string());
+        }
+        return Ok((detect_image_format(&bytes), bytes));
+    }
+
+    let mut res = agent()
+        .get(url)
+        .call()
+        .map_err(|e| format!("Image fetch error: {e}"))?;
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    let bytes = res
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("Image read error: {e}"))?;
+    if bytes.len() < 12 {
+        return Err("Empty image".to_string());
+    }
+    Ok((detect_image_format(&bytes), bytes))
+}
+
+pub fn open_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let status = Command::new("cmd").args(["/C", "start", "", url]).spawn();
     #[cfg(target_os = "macos")]

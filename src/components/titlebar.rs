@@ -1,7 +1,7 @@
 use gpui::{
     AnimationExt, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Transformation, Window,
-    WindowControlArea, div, px, radians, size, svg,
+    WindowControlArea, div, prelude::FluentBuilder, px, size, svg,
 };
 
 use crate::theme::{
@@ -49,6 +49,7 @@ impl ControlState {
 }
 
 pub struct WindowChrome {
+    inline: bool,
     min_btn: ControlState,
     max_btn: ControlState,
     close_btn: ControlState,
@@ -57,6 +58,16 @@ pub struct WindowChrome {
 impl WindowChrome {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
+            inline: false,
+            min_btn: ControlState::default(),
+            max_btn: ControlState::default(),
+            close_btn: ControlState::default(),
+        }
+    }
+
+    pub fn new_inline(_cx: &mut Context<Self>) -> Self {
+        Self {
+            inline: true,
             min_btn: ControlState::default(),
             max_btn: ControlState::default(),
             close_btn: ControlState::default(),
@@ -70,34 +81,14 @@ impl Render for WindowChrome {
         let max_target = self.max_btn.target();
         let close_target = self.close_btn.target();
 
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(px(40.0))
+        let controls = div()
+            .h_full()
+            .when(!self.inline, |d| d.pr(px(6.0)).pt(px(4.0)))
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
+            .gap(px(3.0))
             .child(
-                // Invisible full-width drag region
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(
-                // Custom animated top-right window controls (─, ▢, ×)
-                div()
-                    .h_full()
-                    .pr(px(6.0))
-                    .pt(px(4.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(
                         div()
                             .id("win-btn-min")
                             .w(px(38.0))
@@ -283,17 +274,15 @@ impl Render for WindowChrome {
                                             let h = v.clamp(0.0, 1.2);
                                             let p = (-v).clamp(0.0, 1.0);
                                             let active = (h + p).clamp(0.0, 1.0);
-                                            let scale = 1.0 + 0.12 * h - 0.16 * p;
-                                            let rot = h * 0.22;
+                                            let scale = 1.0 + 0.10 * h - 0.14 * p;
                                             el.text_color(lerp_rgb(
                                                 TEXT_PRIMARY,
                                                 TEXT_ON_BRAND,
                                                 active,
                                             ))
-                                            .with_transformation(
-                                                Transformation::rotate(radians(rot))
-                                                    .with_scaling(size(scale, scale)),
-                                            )
+                                            .with_transformation(Transformation::scale(size(
+                                                scale, scale,
+                                            )))
                                         },
                                     ),
                             )
@@ -318,7 +307,28 @@ impl Render for WindowChrome {
                                         .shadow(vec![make_shadow(DANGER, 0.28 * h, 3.0 * h, 10.0 * h)])
                                 },
                             ),
-                    ),
-            )
+                    );
+
+        if self.inline {
+            controls
+        } else {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(40.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
+                .child(controls)
+        }
     }
 }

@@ -29,6 +29,32 @@ const WIN_MAX_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 
 const WIN_CLOSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06z"/></svg>"##;
 
+// Navigation & player filled icons
+const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.86-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/></svg>"##;
+const PAUSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4.5" height="16" rx="1.5"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.5"/></svg>"##;
+const PREV_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="2.2" height="14" rx="1.1"/><path d="M18.2 5.4a1 1 0 0 1 1.5.86v11.48a1 1 0 0 1-1.5.86l-9.3-5.74a1 1 0 0 1 0-1.72l9.3-5.74z"/></svg>"##;
+const NEXT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="16.8" y="5" width="2.2" height="14" rx="1.1"/><path d="M5.8 5.4a1 1 0 0 0-1.5.86v11.48a1 1 0 0 0 1.5.86l9.3-5.74a1 1 0 0 0 0-1.72L5.8 5.4z"/></svg>"##;
+const HEART_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>"##;
+const SEARCH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.23 4.24a1 1 0 0 0 1.42-1.42l-4.24-4.23A7.5 7.5 0 0 0 10.5 3zM5 10.5a5.5 5.5 0 1 1 11 0 5.5 5.5 0 0 1-11 0z"/></svg>"##;
+const HOME_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M11.3 2.3a1 1 0 0 1 1.4 0l8.5 8a1 1 0 0 1-.68 1.73H19v8a1 1 0 0 1-1 1h-4.5v-6h-3v6H6a1 1 0 0 1-1-1v-8H3.48a1 1 0 0 1-.68-1.73l8.5-8z"/></svg>"##;
+const LIBRARY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="3" height="16" rx="1.2"/><rect x="9.5" y="4" width="3" height="16" rx="1.2"/><path d="M15.2 4.6a1 1 0 0 1 1.28-.6l3.2 1.15a1 1 0 0 1 .6 1.28l-3.7 13.1a1 1 0 0 1-1.28.6l-3.2-1.15a1 1 0 0 1-.6-1.28l3.7-13.1z"/></svg>"##;
+const LYRICS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h5V3h-7z"/></svg>"##;
+const WRAPPED_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4L12 2z"/></svg>"##;
+const VOLUME_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 4V5L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4.03v8.05A4.49 4.49 0 0 0 16.5 12z"/></svg>"##;
+const VOLUME_MUTE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 4V5L7 9H3zm13.3 3 2.85-2.85a1 1 0 1 0-1.4-1.4L14.9 10.6l-2.85-2.85a1 1 0 0 0-1.4 1.4L13.5 12l-2.85 2.85a1 1 0 1 0 1.4 1.4l2.85-2.85 2.85 2.85a1 1 0 0 0 1.4-1.4L16.3 12z"/></svg>"##;
+const SETTINGS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10.4 2.3a1.7 1.7 0 0 1 3.2 0l.4 1.3a7.6 7.6 0 0 1 1.7.7l1.2-.6a1.7 1.7 0 0 1 2.3 2.3l-.6 1.2c.3.5.5 1.1.7 1.7l1.3.4a1.7 1.7 0 0 1 0 3.2l-1.3.4a7.6 7.6 0 0 1-.7 1.7l.6 1.2a1.7 1.7 0 0 1-2.3 2.3l-1.2-.6a7.6 7.6 0 0 1-1.7.7l-.4 1.3a1.7 1.7 0 0 1-3.2 0l-.4-1.3a7.6 7.6 0 0 1-1.7-.7l-1.2.6a1.7 1.7 0 0 1-2.3-2.3l.6-1.2a7.6 7.6 0 0 1-.7-1.7l-1.3-.4a1.7 1.7 0 0 1 0-3.2l1.3-.4a7.6 7.6 0 0 1 .7-1.7l-.6-1.2a1.7 1.7 0 0 1 2.3-2.3l1.2.6c.5-.3 1.1-.5 1.7-.7l.4-1.3zM12 8.75a3.25 3.25 0 1 0 0 6.5 3.25 3.25 0 0 0 0-6.5z"/></svg>"##;
+const SHUFFLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M17.3 4.3a1 1 0 0 1 1.4 0l2.5 2.5a1 1 0 0 1 0 1.4l-2.5 2.5a1 1 0 1 1-1.4-1.4l.8-.8H16c-1.1 0-2 .6-2.8 1.8l-3.4 5.2C8.7 17.2 7.2 18 5.4 18H3a1 1 0 1 1 0-2h2.4c1.1 0 2-.6 2.8-1.8l3.4-5.2C12.7 7.3 14.2 6.5 16 6.5h2.1l-.8-.8a1 1 0 0 1 0-1.4zM3 6.5h2.4c1.5 0 2.8.6 3.8 1.9l-1.2 1.8c-.6-.9-1.5-1.7-2.6-1.7H3a1 1 0 1 1 0-2zm14.3 6.8a1 1 0 0 1 1.4 0l2.5 2.5a1 1 0 0 1 0 1.4l-2.5 2.5a1 1 0 1 1-1.4-1.4l.8-.8H16c-1.5 0-2.8-.6-3.8-1.9l1.2-1.8c.6.9 1.5 1.7 2.6 1.7h2.1l-.8-.8a1 1 0 0 1 0-1.4z"/></svg>"##;
+const REPEAT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M17 2.8a1 1 0 0 1 1.4 0l2.8 2.8a1 1 0 0 1 0 1.4l-2.8 2.8A1 1 0 0 1 17 8.4l1.1-1.1H7a3 3 0 0 0-3 3v1.2a1 1 0 1 1-2 0v-1.2a5 5 0 0 1 5-5h11.1L17 4.2a1 1 0 0 1 0-1.4zm4 9.7a1 1 0 0 1 1 1v1.2a5 5 0 0 1-5 5H5.9L7 20.8a1 1 0 1 1-1.4 1.4l-2.8-2.8a1 1 0 0 1 0-1.4l2.8-2.8a1 1 0 0 1 1.4 1.4l-1.1 1.1H17a3 3 0 0 0 3-3v-1.2a1 1 0 0 1 1-1z"/></svg>"##;
+const DEVICES_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6h-2V5H6v9h6v2H3a1 1 0 0 1-1-1v-1h2V5zm11 7a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2v-7zm2 0v7h3v-7h-3z"/></svg>"##;
+const CHEVRON_LEFT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M15.4 5.3a1 1 0 0 1 0 1.4L10.1 12l5.3 5.3a1 1 0 1 1-1.4 1.4l-6-6a1 1 0 0 1 0-1.4l6-6a1 1 0 0 1 1.4 0z"/></svg>"##;
+const CHEVRON_RIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M8.6 5.3a1 1 0 0 1 1.4 0l6 6a1 1 0 0 1 0 1.4l-6 6a1 1 0 1 1-1.4-1.4l5.3-5.3-5.3-5.3a1 1 0 0 1 0-1.4z"/></svg>"##;
+const SLIDERS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M4 7a1 1 0 0 1 1-1h5a2.5 2.5 0 0 1 4.9 0H19a1 1 0 1 1 0 2h-4.1a2.5 2.5 0 0 1-4.9 0H5a1 1 0 0 1-1-1zm0 10a1 1 0 0 1 1-1h2.1a2.5 2.5 0 0 1 4.9 0H19a1 1 0 1 1 0 2h-7a2.5 2.5 0 0 1-4.9 0H5a1 1 0 0 1-1-1z"/></svg>"##;
+const PLUS_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4a1.2 1.2 0 0 1 1.2 1.2v5.6h5.6a1.2 1.2 0 1 1 0 2.4h-5.6v5.6a1.2 1.2 0 1 1-2.4 0v-5.6H5.2a1.2 1.2 0 1 1 0-2.4h5.6V5.2A1.2 1.2 0 0 1 12 4z"/></svg>"##;
+const TRASH_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M9 3.5A1.5 1.5 0 0 1 10.5 2h3A1.5 1.5 0 0 1 15 3.5V5h4a1 1 0 1 1 0 2h-1.1l-.8 12.2A2.5 2.5 0 0 1 14.6 21.5H9.4a2.5 2.5 0 0 1-2.5-2.3L6.1 7H5a1 1 0 1 1 0-2h4V3.5zm2 1.5h2V4h-2v1zm-2.9 2 .78 12a.5.5 0 0 0 .5.5h5.24a.5.5 0 0 0 .5-.5L15.9 7H8.1z"/></svg>"##;
+const IMPORT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a1 1 0 0 1 1 1v9.59l2.8-2.8a1 1 0 1 1 1.4 1.42l-4.5 4.5a1 1 0 0 1-1.4 0l-4.5-4.5a1 1 0 1 1 1.4-1.42l2.8 2.8V4a1 1 0 0 1 1-1zM4 17a1 1 0 0 1 1 1v1h14v-1a1 1 0 1 1 2 0v2a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1z"/></svg>"##;
+const CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M20.3 6.3a1 1 0 0 1 0 1.4l-10 10a1 1 0 0 1-1.4 0l-4.5-4.5a1 1 0 1 1 1.4-1.4l3.8 3.8 9.3-9.3a1 1 0 0 1 1.4 0z"/></svg>"##;
+const CLOSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M6.3 6.3a1 1 0 0 1 1.4 0L12 10.6l4.3-4.3a1 1 0 1 1 1.4 1.4L13.4 12l4.3 4.3a1 1 0 0 1-1.4 1.4L12 13.4l-4.3 4.3a1 1 0 0 1-1.4-1.4L10.6 12 6.3 7.7a1 1 0 0 1 0-1.4z"/></svg>"##;
+
 pub struct LoomAssets;
 
 impl AssetSource for LoomAssets {
@@ -49,6 +75,30 @@ impl AssetSource for LoomAssets {
             "icons/win-min.svg" => Some(WIN_MIN_SVG),
             "icons/win-max.svg" => Some(WIN_MAX_SVG),
             "icons/win-close.svg" => Some(WIN_CLOSE_SVG),
+            "icons/play.svg" => Some(PLAY_SVG),
+            "icons/pause.svg" => Some(PAUSE_SVG),
+            "icons/prev.svg" => Some(PREV_SVG),
+            "icons/next.svg" => Some(NEXT_SVG),
+            "icons/heart.svg" => Some(HEART_SVG),
+            "icons/search.svg" => Some(SEARCH_SVG),
+            "icons/home.svg" => Some(HOME_SVG),
+            "icons/library.svg" => Some(LIBRARY_SVG),
+            "icons/lyrics.svg" => Some(LYRICS_SVG),
+            "icons/wrapped.svg" => Some(WRAPPED_SVG),
+            "icons/volume.svg" => Some(VOLUME_SVG),
+            "icons/volume-mute.svg" => Some(VOLUME_MUTE_SVG),
+            "icons/settings.svg" => Some(SETTINGS_SVG),
+            "icons/shuffle.svg" => Some(SHUFFLE_SVG),
+            "icons/repeat.svg" => Some(REPEAT_SVG),
+            "icons/devices.svg" => Some(DEVICES_SVG),
+            "icons/chevron-left.svg" => Some(CHEVRON_LEFT_SVG),
+            "icons/chevron-right.svg" => Some(CHEVRON_RIGHT_SVG),
+            "icons/sliders.svg" => Some(SLIDERS_SVG),
+            "icons/plus.svg" => Some(PLUS_SVG),
+            "icons/trash.svg" => Some(TRASH_SVG),
+            "icons/import.svg" => Some(IMPORT_SVG),
+            "icons/check.svg" => Some(CHECK_SVG),
+            "icons/close.svg" => Some(CLOSE_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -71,6 +121,30 @@ impl AssetSource for LoomAssets {
             "icons/win-min.svg".into(),
             "icons/win-max.svg".into(),
             "icons/win-close.svg".into(),
+            "icons/play.svg".into(),
+            "icons/pause.svg".into(),
+            "icons/prev.svg".into(),
+            "icons/next.svg".into(),
+            "icons/heart.svg".into(),
+            "icons/search.svg".into(),
+            "icons/home.svg".into(),
+            "icons/library.svg".into(),
+            "icons/lyrics.svg".into(),
+            "icons/wrapped.svg".into(),
+            "icons/volume.svg".into(),
+            "icons/volume-mute.svg".into(),
+            "icons/settings.svg".into(),
+            "icons/shuffle.svg".into(),
+            "icons/repeat.svg".into(),
+            "icons/devices.svg".into(),
+            "icons/chevron-left.svg".into(),
+            "icons/chevron-right.svg".into(),
+            "icons/sliders.svg".into(),
+            "icons/plus.svg".into(),
+            "icons/trash.svg".into(),
+            "icons/import.svg".into(),
+            "icons/check.svg".into(),
+            "icons/close.svg".into(),
         ])
     }
 }
