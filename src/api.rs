@@ -990,6 +990,198 @@ pub fn fetch_remote_image(url: &str) -> Result<(gpui::ImageFormat, Vec<u8>), Str
     Ok((detect_image_format(&bytes), bytes))
 }
 
+pub struct AmbientBackdropData {
+    pub base_rgb: u32,
+    pub orb_pngs: Vec<Vec<u8>>,
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let l = (max_c + min_c) * 0.5;
+    let d = max_c - min_c;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max_c - min_c).max(1e-5)
+    } else {
+        d / (max_c + min_c).max(1e-5)
+    };
+    let h = if (max_c - r).abs() < 1e-5 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max_c - g).abs() < 1e-5 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
+    if s < 1e-5 {
+        let v = (l.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return (v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let hue2rgb = |mut t: f32| -> f32 {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    (
+        (hue2rgb(h + 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (hue2rgb(h).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (hue2rgb(h - 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn style_orb_color(
+    r: f32,
+    g: f32,
+    b: f32,
+    hue_shift_deg: f32,
+    sat_mult: f32,
+    target_l: f32,
+) -> (u8, u8, u8) {
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+    let nh = (h + hue_shift_deg / 360.0).rem_euclid(1.0);
+    // Boost colorfulness while keeping monochrome covers classy
+    let ns = if s < 0.06 {
+        (s * 1.4).clamp(0.0, 0.25)
+    } else {
+        (s * sat_mult + 0.14).clamp(0.32, 0.94)
+    };
+    let nl = (l * 0.35 + target_l * 0.65).clamp(0.10, 0.62);
+    hsl_to_rgb(nh, ns, nl)
+}
+
+fn make_radial_orb_png(r: u8, g: u8, b: u8, max_alpha: f32) -> Option<Vec<u8>> {
+    const N: u32 = 128;
+    const PAD: f32 = 6.0;
+    let mut img = image::RgbaImage::new(N, N);
+    let center = (N as f32 - 1.0) * 0.5;
+    let radius = (center - PAD).max(1.0);
+    for y in 0..N {
+        for x in 0..N {
+            let dx = (x as f32 - center) / radius;
+            let dy = (y as f32 - center) / radius;
+            let dist_sq = dx * dx + dy * dy;
+            // C² zero-derivative Gaussian falloff with a 6-texel pure-transparent safety border
+            // so GPU texture-atlas bilinear magnification can NEVER produce a box edge seam!
+            let falloff = if dist_sq >= 1.0 {
+                0.0
+            } else {
+                let edge = 1.0 - dist_sq;
+                (edge * edge * edge) * (-dist_sq * 2.0).exp()
+            };
+            let a = (falloff * max_alpha * 255.0).clamp(0.0, 255.0).round() as u8;
+            if a == 0 {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+            } else {
+                img.put_pixel(x, y, image::Rgba([r, g, b, a]));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// Extract 4 distinct vibrant quadrant colors + 1 deep atmospheric shadow cloud from album art
+/// so the Live Lyrics background visibly breathes, flows, and shimmers even on monochrome covers.
+pub fn build_ambient_backdrop(raw_bytes: &[u8]) -> Option<AmbientBackdropData> {
+    let decoded = image::load_from_memory(raw_bytes).ok()?;
+    let small = decoded.resize_exact(24, 24, image::imageops::FilterType::Triangle);
+    let rgba = small.to_rgba8();
+
+    let quads = [(0..12, 0..12), (12..24, 0..12), (0..12, 12..24), (12..24, 12..24)];
+    // Subtle harmonious hue/luminance offsets so every orb contrasts against its neighbors in motion
+    let orb_specs: [(f32, f32, f32, f32); 4] = [
+        (10.0, 1.45, 0.48, 0.86),  // Luminous primary bloom
+        (-22.0, 1.55, 0.36, 0.78), // Deep contrasting jewel tone
+        (26.0, 1.40, 0.52, 0.74),  // Warm/bright highlight cloud
+        (-12.0, 1.35, 0.30, 0.72), // Rich secondary midtone
+    ];
+
+    let mut orb_pngs = Vec::with_capacity(5);
+    let mut avg_r = 0.0f32;
+    let mut avg_g = 0.0f32;
+    let mut avg_b = 0.0f32;
+
+    for (idx, (xr, yr)) in quads.into_iter().enumerate() {
+        let mut sum_r = 0.0f32;
+        let mut sum_g = 0.0f32;
+        let mut sum_b = 0.0f32;
+        let mut best_sat = -1.0f32;
+        let mut best_rgb = (0.25f32, 0.20f32, 0.28f32);
+        let mut count = 0.0f32;
+
+        for y in yr {
+            for x in xr.clone() {
+                let p = rgba.get_pixel(x, y);
+                let r = p[0] as f32 / 255.0;
+                let g = p[1] as f32 / 255.0;
+                let b = p[2] as f32 / 255.0;
+                sum_r += r;
+                sum_g += g;
+                sum_b += b;
+                count += 1.0;
+
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let chroma = max_c - min_c;
+                let score = chroma * (0.4 + 0.6 * max_c) * (1.0 - (max_c - 0.86).max(0.0) * 2.0);
+                if score > best_sat {
+                    best_sat = score;
+                    best_rgb = (r, g, b);
+                }
+            }
+        }
+        let mr = sum_r / count.max(1.0);
+        let mg = sum_g / count.max(1.0);
+        let mb = sum_b / count.max(1.0);
+        avg_r += mr * 0.25;
+        avg_g += mg * 0.25;
+        avg_b += mb * 0.25;
+
+        let cr = best_rgb.0 * 0.68 + mr * 0.32;
+        let cg = best_rgb.1 * 0.68 + mg * 0.32;
+        let cb = best_rgb.2 * 0.68 + mb * 0.32;
+        let (h_shift, sat_m, target_l, alpha) = orb_specs[idx];
+        let (or, og, ob) = style_orb_color(cr, cg, cb, h_shift, sat_m, target_l);
+        if let Some(png) = make_radial_orb_png(or, og, ob, alpha) {
+            orb_pngs.push(png);
+        }
+    }
+
+    // 5th orb: Deep velvet shadow cloud drifting across the luminous blooms for unmistakable fluid depth
+    let (dr, dg, db) = style_orb_color(avg_r, avg_g, avg_b, -18.0, 1.15, 0.07);
+    if let Some(shadow_png) = make_radial_orb_png(dr, dg, db, 0.72) {
+        orb_pngs.push(shadow_png);
+    }
+
+    // Deep atmospheric base derived from cover average
+    let (br, bg, bb) = style_orb_color(avg_r, avg_g, avg_b, 0.0, 1.20, 0.13);
+    let base_rgb = ((br as u32) << 16) | ((bg as u32) << 8) | (bb as u32);
+
+    Some(AmbientBackdropData { base_rgb, orb_pngs })
+}
+
 pub fn open_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let status = Command::new("cmd").args(["/C", "start", "", url]).spawn();

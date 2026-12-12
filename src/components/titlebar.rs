@@ -50,6 +50,7 @@ impl ControlState {
 
 pub struct WindowChrome {
     inline: bool,
+    dark: bool,
     min_btn: ControlState,
     max_btn: ControlState,
     close_btn: ControlState,
@@ -59,6 +60,7 @@ impl WindowChrome {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             inline: false,
+            dark: false,
             min_btn: ControlState::default(),
             max_btn: ControlState::default(),
             close_btn: ControlState::default(),
@@ -68,9 +70,17 @@ impl WindowChrome {
     pub fn new_inline(_cx: &mut Context<Self>) -> Self {
         Self {
             inline: true,
+            dark: false,
             min_btn: ControlState::default(),
             max_btn: ControlState::default(),
             close_btn: ControlState::default(),
+        }
+    }
+
+    pub fn set_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if self.dark != dark {
+            self.dark = dark;
+            cx.notify();
         }
     }
 }
@@ -80,6 +90,14 @@ impl Render for WindowChrome {
         let min_target = self.min_btn.target();
         let max_target = self.max_btn.target();
         let close_target = self.close_btn.target();
+        let is_dark = self.dark;
+        let icon_rest = if is_dark { 0xF0F0F5 } else { TEXT_SECONDARY };
+        let icon_hover = if is_dark { 0xFFFFFF } else { TEXT_PRIMARY };
+        let close_rest = if is_dark { 0xFFFFFF } else { TEXT_PRIMARY };
+        let hover_bg = if is_dark { 0xFFFFFF } else { BG_HOVER };
+        let press_bg = if is_dark { 0xFFFFFF } else { 0xE2DAD1 };
+        let hover_bg_alpha = if is_dark { 0.18 } else { 0.85 };
+        let press_bg_alpha = if is_dark { 0.28 } else { 0.95 };
 
         let controls = div()
             .h_full()
@@ -132,11 +150,11 @@ impl Render for WindowChrome {
                                         "win-min-icon-spring",
                                         SpringAnimation::new(SpringConfig::new(500.0, 28.0, 1.0))
                                             .to(min_target),
-                                        |el, v| {
+                                        move |el, v| {
                                             let h = v.clamp(0.0, 1.2);
                                             let p = (-v).clamp(0.0, 1.0);
                                             let scale = 1.0 + 0.10 * h - 0.14 * p;
-                                            el.text_color(lerp_rgb(TEXT_SECONDARY, TEXT_PRIMARY, h))
+                                            el.text_color(lerp_rgb(icon_rest, icon_hover, h))
                                                 .with_transformation(Transformation::scale(size(
                                                     scale, scale,
                                                 )))
@@ -147,11 +165,11 @@ impl Render for WindowChrome {
                                 "win-min-bg-spring",
                                 SpringAnimation::new(SpringConfig::new(480.0, 30.0, 1.0))
                                     .to(min_target),
-                                |el, v| {
+                                move |el, v| {
                                     let h = v.clamp(0.0, 1.0);
                                     let p = (-v).clamp(0.0, 1.0);
-                                    let alpha = (0.0 + 0.85 * h + 0.95 * p).clamp(0.0, 1.0);
-                                    let col = if p > 0.01 { 0xE2DAD1 } else { BG_HOVER };
+                                    let alpha = (hover_bg_alpha * h + press_bg_alpha * p).clamp(0.0, 1.0);
+                                    let col = if p > 0.01 { press_bg } else { hover_bg };
                                     let a_byte = (alpha * 255.0).round() as u32;
                                     el.bg(color_alpha((col << 8) | a_byte))
                                 },
@@ -201,11 +219,11 @@ impl Render for WindowChrome {
                                         "win-max-icon-spring",
                                         SpringAnimation::new(SpringConfig::new(500.0, 28.0, 1.0))
                                             .to(max_target),
-                                        |el, v| {
+                                        move |el, v| {
                                             let h = v.clamp(0.0, 1.2);
                                             let p = (-v).clamp(0.0, 1.0);
                                             let scale = 1.0 + 0.10 * h - 0.14 * p;
-                                            el.text_color(lerp_rgb(TEXT_SECONDARY, TEXT_PRIMARY, h))
+                                            el.text_color(lerp_rgb(icon_rest, icon_hover, h))
                                                 .with_transformation(Transformation::scale(size(
                                                     scale, scale,
                                                 )))
@@ -216,11 +234,11 @@ impl Render for WindowChrome {
                                 "win-max-bg-spring",
                                 SpringAnimation::new(SpringConfig::new(480.0, 30.0, 1.0))
                                     .to(max_target),
-                                |el, v| {
+                                move |el, v| {
                                     let h = v.clamp(0.0, 1.0);
                                     let p = (-v).clamp(0.0, 1.0);
-                                    let alpha = (0.0 + 0.85 * h + 0.95 * p).clamp(0.0, 1.0);
-                                    let col = if p > 0.01 { 0xE2DAD1 } else { BG_HOVER };
+                                    let alpha = (hover_bg_alpha * h + press_bg_alpha * p).clamp(0.0, 1.0);
+                                    let col = if p > 0.01 { press_bg } else { hover_bg };
                                     let a_byte = (alpha * 255.0).round() as u32;
                                     el.bg(color_alpha((col << 8) | a_byte))
                                 },
@@ -270,13 +288,13 @@ impl Render for WindowChrome {
                                         "win-close-icon-spring",
                                         SpringAnimation::new(SpringConfig::new(480.0, 25.0, 1.0))
                                             .to(close_target),
-                                        |el, v| {
+                                        move |el, v| {
                                             let h = v.clamp(0.0, 1.2);
                                             let p = (-v).clamp(0.0, 1.0);
                                             let active = (h + p).clamp(0.0, 1.0);
                                             let scale = 1.0 + 0.10 * h - 0.14 * p;
                                             el.text_color(lerp_rgb(
-                                                TEXT_PRIMARY,
+                                                close_rest,
                                                 TEXT_ON_BRAND,
                                                 active,
                                             ))

@@ -3013,6 +3013,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "image",
  "rodio",
  "serde",
  "serde_json",

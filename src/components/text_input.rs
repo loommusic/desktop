@@ -388,22 +388,25 @@ impl Render for TextInput {
             0.0_f32
         };
 
+        let has_label = !self.label.is_empty();
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .when(has_label, |d| d.gap(px(6.0)))
             .w_full()
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_focused {
-                        color(TEXT_PRIMARY)
-                    } else {
-                        color(TEXT_SECONDARY)
-                    })
-                    .child(self.label.clone()),
-            )
+            .when(has_label, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_focused {
+                            color(TEXT_PRIMARY)
+                        } else {
+                            color(TEXT_SECONDARY)
+                        })
+                        .child(self.label.clone()),
+                )
+            })
             .child(
                 div()
                     .id(self.id.clone())

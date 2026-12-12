@@ -1,9 +1,9 @@
 use gpui::{
-    AnimationExt, AppContext, Bounds, Context, ElementId, Entity, EventEmitter, Image,
+    Animation, AnimationExt, AppContext, Bounds, Context, ElementId, Entity, EventEmitter, Image,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, SpringAnimation, SpringConfig, StatefulInteractiveElement,
-    Styled, Window, WindowControlArea, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder, px, svg,
+    ObjectFit, ParentElement, Pixels, Render, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, svg,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,45 +16,46 @@ use crate::api::{
 use crate::audio::AudioEngine;
 use crate::components::text_input::TextInput;
 use crate::components::titlebar::WindowChrome;
-use crate::youtube::{self, DeviceAuthChallenge};
 use crate::theme::{
     BG_ALABASTER, BG_HOVER, BG_SUBTLE, BG_WHITE, BORDER_DEFAULT, BORDER_SUBTLE, BRAND_HOVER,
     BRAND_PEACH, BRAND_PRIMARY, BRAND_TINT, DANGER, SUCCESS, TEXT_MUTED, TEXT_ON_BRAND,
-    TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha, lerp_rgb, make_inset_shadow, make_shadow,
+    TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha, make_inset_shadow, make_shadow,
 };
+use crate::youtube::{self, DeviceAuthChallenge};
+
+#[derive(Clone)]
+struct AmbientScene {
+    base_rgb: u32,
+    orbs: Vec<Arc<Image>>,
+}
 
 #[derive(Debug, Clone)]
 pub enum HomeViewEvent {
     SignOut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavTab {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Page {
     Home,
     Search,
     Library,
+    LikedSongs,
+    Playlist(String),
+    Import,
     Wrapped,
     Settings,
 }
 
-impl NavTab {
-    fn top_index(self) -> Option<usize> {
+impl Page {
+    fn top_nav_index(&self) -> Option<usize> {
         match self {
-            NavTab::Home => Some(0),
-            NavTab::Search => Some(1),
-            NavTab::Library => Some(2),
-            NavTab::Wrapped => Some(3),
-            NavTab::Settings => None,
+            Page::Home => Some(0),
+            Page::Search => Some(1),
+            Page::Library | Page::LikedSongs | Page::Playlist(_) | Page::Import => Some(2),
+            Page::Wrapped => Some(3),
+            Page::Settings => None,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LibrarySelection {
-    Overview,
-    LikedSongs,
-    Playlist(String),
-    Import,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,9 +69,15 @@ enum SettingsSection {
 pub struct HomeView {
     token: String,
     user: UserProfile,
-    active_tab: NavTab,
-    lyrics_open: bool,
     window_chrome: Entity<WindowChrome>,
+
+    // Real page navigation history & smooth transition animations
+    page: Page,
+    nav_history: Vec<Page>,
+    nav_pos: usize,
+    page_anim_rev: u64,
+    lyrics_open: bool,
+    lyrics_anim_rev: u64,
 
     // Search
     search_input: Entity<TextInput>,
@@ -81,7 +88,6 @@ pub struct HomeView {
 
     // Library & Playlists
     playlists: Vec<ApiPlaylist>,
-    selected_library: LibrarySelection,
     active_playlist: Option<ApiPlaylist>,
     active_playlist_items: Vec<ApiPlaylistItem>,
     playlist_loading: bool,
@@ -97,7 +103,7 @@ pub struct HomeView {
     import_job: Option<ApiImportJob>,
     import_error: Option<String>,
 
-    // Recommendations, History & Likes
+    // Home Feeds & Likes
     recommendations: Vec<ApiTrack>,
     recent_tracks: Vec<ApiTrack>,
     liked_tracks: Vec<ApiTrack>,
@@ -119,7 +125,7 @@ pub struct HomeView {
     oauth_accounts: Vec<ApiOAuthAccount>,
     connect_devices: Vec<ApiConnectDevice>,
 
-    // Player & 60fps Progressive Lyrics
+    // Native Audio Player & 60fps Lyrics
     audio: AudioEngine,
     audio_loading: bool,
     play_request_id: u64,
@@ -133,6 +139,14 @@ pub struct HomeView {
     shuffle: bool,
     repeat: bool,
     position_ms: u64,
+    display_pos_ms: f64,
+    anim_time_s: f32,
+    lyrics_scroll_y: f32,
+    lyrics_scroll_vel: f32,
+    lyrics_scroll_init: bool,
+    lyrics_line_focus: HashMap<usize, f32>,
+    lyrics_wave_line: Option<usize>,
+    lyrics_wave_pos: f32,
     last_tick: Instant,
     volume: f32,
     muted: bool,
@@ -145,12 +159,38 @@ pub struct HomeView {
     lyrics_loading: bool,
     lyrics_error: Option<String>,
 
-    // Remote image cache (album covers + user avatar, supports http & data:image)
+    // Remote image cache + GPU-blurred multi-orb ambient album-art scenes
     image_cache: HashMap<String, Arc<Image>>,
+    ambient_cache: HashMap<String, AmbientScene>,
     image_inflight: HashSet<String>,
 
-    // Feedback toast
+    // Toast notification
     toast: Option<(String, bool)>,
+
+    // Responsive viewport tracking (for fullscreen / high-res scaling)
+    viewport_w: f32,
+    viewport_h: f32,
+}
+
+#[derive(Clone, Copy)]
+struct LyricsMetrics {
+    stage_max_w: f32,
+    stage_px: f32,
+    stage_gap: f32,
+    cover_size: f32,
+    cover_radius: f32,
+    deck_gap: f32,
+    deck_title_sz: f32,
+    deck_artist_sz: f32,
+    play_btn_sz: f32,
+    ctrl_btn_sz: f32,
+    ctrl_icon_sz: f32,
+    font_sz: f32,
+    line_lh: f32,
+    word_gap: f32,
+    dot_sz: f32,
+    anchor_y: f32,
+    chars_per_row: f32,
 }
 
 impl EventEmitter<HomeViewEvent> for HomeView {}
@@ -159,16 +199,21 @@ impl HomeView {
     pub fn new(token: String, user: UserProfile, cx: &mut Context<Self>) -> Self {
         let window_chrome = cx.new(WindowChrome::new_inline);
         let search_input = cx.new(|cx| {
-            TextInput::new("search-input", "", "Search songs, artists, albums...", false, cx)
+            TextInput::new(
+                "search-input",
+                "",
+                "Search songs, artists, albums...",
+                false,
+                cx,
+            )
         });
-        let new_playlist_input = cx.new(|cx| {
-            TextInput::new("new-pl-input", "", "Playlist name...", false, cx)
-        });
+        let new_playlist_input =
+            cx.new(|cx| TextInput::new("new-pl-input", "", "Give your playlist a name...", false, cx));
         let import_url_input = cx.new(|cx| {
             TextInput::new(
                 "import-url-input",
                 "",
-                "Paste Spotify, Deezer, YouTube, or Apple Music URL...",
+                "Paste Spotify, Deezer, YouTube, SoundCloud, or Apple Music URL...",
                 false,
                 cx,
             )
@@ -184,8 +229,7 @@ impl HomeView {
         });
 
         let settings_display_name = cx.new(|cx| {
-            let mut input =
-                TextInput::new("settings-dn-input", "", "Your display name", false, cx);
+            let mut input = TextInput::new("settings-dn-input", "", "Your display name", false, cx);
             if let Some(dn) = &user.display_name {
                 input.set_value(dn.clone(), cx);
             }
@@ -197,13 +241,8 @@ impl HomeView {
             input
         });
         let settings_bio = cx.new(|cx| {
-            let mut input = TextInput::new(
-                "settings-bio-input",
-                "",
-                "Tell people what you listen to...",
-                false,
-                cx,
-            );
+            let mut input =
+                TextInput::new("settings-bio-input", "", "A short bio about your taste...", false, cx);
             if let Some(bio) = &user.bio {
                 input.set_value(bio.clone(), cx);
             }
@@ -219,16 +258,19 @@ impl HomeView {
         let mut this = Self {
             token,
             user,
-            active_tab: NavTab::Home,
-            lyrics_open: false,
             window_chrome,
+            page: Page::Home,
+            nav_history: vec![Page::Home],
+            nav_pos: 0,
+            page_anim_rev: 1,
+            lyrics_open: false,
+            lyrics_anim_rev: 0,
             search_input,
             search_results: Vec::new(),
             search_loading: false,
             search_error: None,
             last_query: String::new(),
             playlists: Vec::new(),
-            selected_library: LibrarySelection::Overview,
             active_playlist: None,
             active_playlist_items: Vec::new(),
             playlist_loading: false,
@@ -270,6 +312,14 @@ impl HomeView {
             shuffle: false,
             repeat: false,
             position_ms: 0,
+            display_pos_ms: 0.0,
+            anim_time_s: 0.0,
+            lyrics_scroll_y: 200.0,
+            lyrics_scroll_vel: 0.0,
+            lyrics_scroll_init: false,
+            lyrics_line_focus: HashMap::new(),
+            lyrics_wave_line: None,
+            lyrics_wave_pos: -3.0,
             last_tick: Instant::now(),
             volume: 0.78,
             muted: false,
@@ -282,8 +332,11 @@ impl HomeView {
             lyrics_loading: false,
             lyrics_error: None,
             image_cache: HashMap::new(),
+            ambient_cache: HashMap::new(),
             image_inflight: HashSet::new(),
             toast: None,
+            viewport_w: 1160.0,
+            viewport_h: 740.0,
         };
 
         this.ensure_user_avatar_loaded(cx);
@@ -301,14 +354,71 @@ impl HomeView {
         cx.notify();
     }
 
+    // ─── Navigation ─────────────────────────────────────────────────────────────
+
+    fn set_lyrics_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.lyrics_open != open {
+            self.lyrics_open = open;
+            self.lyrics_anim_rev = self.lyrics_anim_rev.wrapping_add(1);
+            self.window_chrome.update(cx, |wc, cx| wc.set_dark(open, cx));
+            cx.notify();
+        }
+    }
+
+    fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
+        self.set_lyrics_open(false, cx);
+        if self.page == target {
+            return;
+        }
+        self.nav_history.truncate(self.nav_pos + 1);
+        self.nav_history.push(target.clone());
+        self.nav_pos = self.nav_history.len() - 1;
+        self.apply_page(target, cx);
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.lyrics_open {
+            self.set_lyrics_open(false, cx);
+            return;
+        }
+        if self.nav_pos > 0 {
+            self.nav_pos -= 1;
+            let target = self.nav_history[self.nav_pos].clone();
+            self.apply_page(target, cx);
+        }
+    }
+
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.nav_pos + 1 < self.nav_history.len() {
+            self.nav_pos += 1;
+            let target = self.nav_history[self.nav_pos].clone();
+            self.apply_page(target, cx);
+        }
+    }
+
+    fn apply_page(&mut self, target: Page, cx: &mut Context<Self>) {
+        self.page = target.clone();
+        self.page_anim_rev = self.page_anim_rev.wrapping_add(1);
+        match target {
+            Page::Wrapped if self.wrapped_data.is_none() => {
+                self.load_wrapped(self.wrapped_period, cx);
+            }
+            Page::Playlist(id) => {
+                self.fetch_playlist_contents(id, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    // ─── Data & Image Loading ───────────────────────────────────────────────────
+
     fn sync_settings_inputs(&mut self, cx: &mut Context<Self>) {
         let dn = self.user.display_name.clone().unwrap_or_default();
         let un = self.user.username.clone();
         let bio = self.user.bio.clone().unwrap_or_default();
-        self.settings_display_name
-            .update(cx, |i, cx| i.set_value(dn, cx));
-        self.settings_username
-            .update(cx, |i, cx| i.set_value(un, cx));
+        self.settings_display_name.update(cx, |i, cx| i.set_value(dn, cx));
+        self.settings_username.update(cx, |i, cx| i.set_value(un, cx));
         self.settings_bio.update(cx, |i, cx| i.set_value(bio, cx));
         self.settings_is_public = self.user.is_public;
         self.settings_audio_quality = self
@@ -321,30 +431,56 @@ impl HomeView {
 
     fn ensure_user_avatar_loaded(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = self.user.avatar_url.clone() {
-            self.ensure_image_loaded(&url, cx);
+            self.ensure_image_loaded(&url, false, cx);
         }
     }
 
-    fn ensure_image_loaded(&mut self, url: &str, cx: &mut Context<Self>) {
-        if url.is_empty() || self.image_cache.contains_key(url) || self.image_inflight.contains(url)
-        {
+    fn ensure_image_loaded(&mut self, url: &str, build_ambient: bool, cx: &mut Context<Self>) {
+        if url.is_empty() {
+            return;
+        }
+        let has_img = self.image_cache.contains_key(url);
+        let has_amb = !build_ambient || self.ambient_cache.contains_key(url);
+        if (has_img && has_amb) || self.image_inflight.contains(url) {
             return;
         }
         self.image_inflight.insert(url.to_string());
         let url_owned = url.to_string();
-        let task = cx
-            .background_executor()
-            .spawn(async move { api::fetch_remote_image(&url_owned).map(|res| (url_owned, res)) });
+        let task = cx.background_executor().spawn(async move {
+            let (format, bytes) = api::fetch_remote_image(&url_owned)?;
+            let ambient = if build_ambient {
+                api::build_ambient_backdrop(&bytes)
+            } else {
+                None
+            };
+            Ok::<_, String>((url_owned, format, bytes, ambient))
+        });
 
         cx.spawn(async move |this, cx| {
-            if let Ok((url_key, (format, bytes))) = task.await {
-                let image = Arc::new(Image::from_bytes(format, bytes));
-                let _ = this.update(cx, |view, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok((url_key, format, bytes, ambient_opt)) => {
                     view.image_inflight.remove(&url_key);
-                    view.image_cache.insert(url_key, image);
+                    view.image_cache
+                        .insert(url_key.clone(), Arc::new(Image::from_bytes(format, bytes)));
+                    if let Some(amb_data) = ambient_opt {
+                        let orbs = amb_data
+                            .orb_pngs
+                            .into_iter()
+                            .map(|png| Arc::new(Image::from_bytes(gpui::ImageFormat::Png, png)))
+                            .collect();
+                        view.ambient_cache.insert(
+                            url_key,
+                            AmbientScene {
+                                base_rgb: amb_data.base_rgb,
+                                orbs,
+                            },
+                        );
+                    }
                     cx.notify();
-                });
-            }
+                }
+                Err(_) => {}
+            });
         })
         .detach();
     }
@@ -352,65 +488,28 @@ impl HomeView {
     fn preload_track_covers(&mut self, tracks: &[ApiTrack], cx: &mut Context<Self>) {
         for t in tracks {
             if let Some(url) = &t.cover_url {
-                self.ensure_image_loaded(url, cx);
+                self.ensure_image_loaded(url, false, cx);
             }
         }
     }
 
-    fn start_playback_ticker(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
-            let keep_going = this.update(cx, |view, cx| {
-                let now = Instant::now();
-                view.last_tick = now;
-
-                if view.audio.take_finished() {
-                    if view.repeat {
-                        if let Some(cur) = view.current_track.clone() {
-                            view.play_track(cur, None, cx);
-                        }
-                    } else {
-                        view.position_ms = 0;
-                        view.is_playing = false;
-                        view.play_next(cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-
-                if view.is_playing && !view.seeking && view.audio.has_track() {
-                    let real_pos = view.audio.position_ms();
-                    if real_pos != view.position_ms {
-                        view.position_ms = real_pos;
-                        cx.notify();
-                    }
-                }
-            });
-            if keep_going.is_err() {
-                break;
+    fn dedup_tracks(tracks: Vec<ApiTrack>) -> Vec<ApiTrack> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for t in tracks {
+            let key = format!(
+                "{}|{}",
+                t.title.to_lowercase().trim(),
+                t.artists
+                    .first()
+                    .map(|a| a.to_lowercase())
+                    .unwrap_or_default()
+            );
+            if seen.insert(t.id.clone()) && seen.insert(key) {
+                out.push(t);
             }
-        })
-        .detach();
-    }
-
-    fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
-        let text = msg.into();
-        self.toast = Some((text.clone(), is_error));
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
-            let _ = this.update(cx, |view, cx| {
-                if let Some((cur, _)) = &view.toast {
-                    if cur == &text {
-                        view.toast = None;
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
+        }
+        out
     }
 
     fn load_initial_data(&mut self, cx: &mut Context<Self>) {
@@ -419,7 +518,20 @@ impl HomeView {
             let playlists = api::fetch_playlists(&token).unwrap_or_default();
             let likes = api::fetch_likes(&token).unwrap_or_default();
             let history = api::fetch_history(&token).unwrap_or_default();
-            let recs = api::fetch_recommendations(&token).unwrap_or_default();
+            let mut recs = api::fetch_recommendations(&token).unwrap_or_default();
+            // Keep Home rich and alive even for newer accounts
+            if recs.len() < 5 {
+                if let Ok(discover) = api::search_tracks(&token, "Tame Impala Daft Punk The Weeknd") {
+                    for t in discover {
+                        if !recs.iter().any(|r| r.id == t.id) {
+                            recs.push(t);
+                        }
+                        if recs.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
             let accounts = api::fetch_oauth_accounts(&token).unwrap_or_default();
             let devices = api::fetch_connect_devices(&token).unwrap_or_default();
             (playlists, likes, history, recs, accounts, devices)
@@ -428,13 +540,11 @@ impl HomeView {
         cx.spawn(async move |this, cx| {
             let (playlists, likes, history, recs, accounts, devices) = task.await;
             let _ = this.update(cx, |view, cx| {
-                let pl_covers: Vec<String> = playlists
-                    .iter()
-                    .filter_map(|pl| pl.cover_url.clone())
-                    .collect();
+                let pl_covers: Vec<String> =
+                    playlists.iter().filter_map(|p| p.cover_url.clone()).collect();
                 view.playlists = playlists;
-                for url in pl_covers {
-                    view.ensure_image_loaded(&url, cx);
+                for u in pl_covers {
+                    view.ensure_image_loaded(&u, false, cx);
                 }
 
                 view.liked_ids.clear();
@@ -466,7 +576,7 @@ impl HomeView {
                         .metadata
                         .get("durationMs")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(210_000);
+                        .unwrap_or(0);
                     let cover_url = like
                         .metadata
                         .get("coverUrl")
@@ -482,17 +592,18 @@ impl HomeView {
                     });
                 }
 
-                view.recent_tracks = history;
-                view.recommendations = recs;
+                // Deduplicate Recently Played so the same song never repeats 150 times!
+                view.recent_tracks = Self::dedup_tracks(history);
+                view.recommendations = Self::dedup_tracks(recs);
                 view.oauth_accounts = accounts;
                 view.connect_devices = devices;
 
-                let rec_clone = view.recommendations.clone();
-                let hist_clone = view.recent_tracks.clone();
-                let liked_clone = view.liked_tracks.clone();
-                view.preload_track_covers(&rec_clone, cx);
-                view.preload_track_covers(&hist_clone, cx);
-                view.preload_track_covers(&liked_clone, cx);
+                let rec_c = view.recommendations.clone();
+                let hist_c = view.recent_tracks.clone();
+                let liked_c = view.liked_tracks.clone();
+                view.preload_track_covers(&rec_c, cx);
+                view.preload_track_covers(&hist_c, cx);
+                view.preload_track_covers(&liked_c, cx);
 
                 if view.current_track.is_none() {
                     if let Some(first) = view
@@ -502,6 +613,9 @@ impl HomeView {
                         .or_else(|| view.liked_tracks.first())
                         .cloned()
                     {
+                        if let Some(url) = &first.cover_url {
+                            view.ensure_image_loaded(url, true, cx);
+                        }
                         view.current_track = Some(first);
                         view.queue = if !view.recent_tracks.is_empty() {
                             view.recent_tracks.clone()
@@ -518,6 +632,285 @@ impl HomeView {
         .detach();
     }
 
+    fn lyrics_metrics(&self) -> LyricsMetrics {
+        let vw = self.viewport_w.max(980.0);
+        let vh = self.viewport_h.max(660.0);
+        let scale = ((vw / 1280.0).min(vh / 800.0)).clamp(0.86, 1.48);
+        let stage_max_w = (1380.0 + (vw - 1280.0).max(0.0) * 0.34).clamp(1380.0, 1660.0);
+        let stage_px = (56.0 * scale).clamp(36.0, 92.0);
+        let stage_gap = (74.0 * scale).clamp(48.0, 118.0);
+        let cover_size = (320.0 * scale).clamp(276.0, 448.0);
+        let cover_radius = (20.0 * scale).clamp(18.0, 28.0);
+        let deck_gap = (18.0 * scale).clamp(15.0, 26.0);
+        let deck_title_sz = (19.5 * scale).clamp(18.0, 26.0);
+        let deck_artist_sz = (14.0 * scale).clamp(13.0, 18.0);
+        let play_btn_sz = (46.0 * scale).clamp(44.0, 58.0);
+        let ctrl_btn_sz = (36.0 * scale).clamp(34.0, 44.0);
+        let ctrl_icon_sz = (18.0 * scale).clamp(17.0, 22.0);
+        let font_sz = (33.0 * scale).clamp(28.0, 44.0);
+        let line_lh = (font_sz * 1.32).round();
+        let word_gap = (font_sz * 0.27).clamp(8.0, 12.5);
+        let dot_sz = (11.0 * scale).clamp(10.0, 15.0);
+        let anchor_y = ((vh - 64.0) * 0.36).clamp(165.0, 440.0);
+
+        let effective_stage_w = vw.min(stage_max_w);
+        let lyrics_col_w = (effective_stage_w - stage_px * 2.0 - cover_size - stage_gap).max(320.0);
+        let chars_per_row = (lyrics_col_w / (font_sz * 0.56)).clamp(18.0, 44.0);
+
+        LyricsMetrics {
+            stage_max_w,
+            stage_px,
+            stage_gap,
+            cover_size,
+            cover_radius,
+            deck_gap,
+            deck_title_sz,
+            deck_artist_sz,
+            play_btn_sz,
+            ctrl_btn_sz,
+            ctrl_icon_sz,
+            font_sz,
+            line_lh,
+            word_gap,
+            dot_sz,
+            anchor_y,
+            chars_per_row,
+        }
+    }
+
+    fn estimate_line_heights(lyrics: &ApiLyrics, m: LyricsMetrics) -> Vec<f32> {
+        lyrics
+            .synced_lines
+            .iter()
+            .map(|l| {
+                if l.is_instrumental {
+                    (m.line_lh * 1.55).round()
+                } else {
+                    let chars = l.text.chars().count();
+                    let rows = ((chars as f32 / m.chars_per_row).ceil() as u32).clamp(1, 3);
+                    (m.line_lh * 0.62) + (rows as f32) * (m.line_lh + 2.0)
+                }
+            })
+            .collect()
+    }
+
+    fn compute_target_wave_pos(
+        line: &api::ApiLyricLine,
+        next_start_ms: Option<u64>,
+        effective_ms_f: f64,
+    ) -> f32 {
+        if line.words.is_empty() {
+            // Smooth fallback sweep for line-synced lyrics without syllable/word timestamps
+            let total_chars = line.text.chars().count().max(1) as f32;
+            let start_f = line.start_ms as f64;
+            let end_f = line
+                .end_ms
+                .or(next_start_ms)
+                .map(|e| e.max(line.start_ms + 400))
+                .unwrap_or(line.start_ms + 3200) as f64;
+            let dur = (end_f - start_f).max(250.0);
+            let frac = ((effective_ms_f - start_f) / dur).clamp(0.0, 1.15) as f32;
+            return -2.5 + (total_chars + 5.5) * frac;
+        }
+
+        let mut segs: Vec<(f64, f64, usize, usize)> = Vec::new();
+        let mut cursor_idx = 0usize;
+        for (wi, word) in line.words.iter().enumerate() {
+            if wi > 0 {
+                cursor_idx += 1;
+            }
+            if !word.syllables.is_empty() {
+                for syl in &word.syllables {
+                    let len = syl.text.chars().count().max(1);
+                    segs.push((
+                        syl.start_ms as f64,
+                        syl.end_ms.max(syl.start_ms + 40) as f64,
+                        cursor_idx,
+                        cursor_idx + len,
+                    ));
+                    cursor_idx += len;
+                }
+            } else {
+                let len = word.text.chars().count().max(1);
+                segs.push((
+                    word.start_ms as f64,
+                    word.end_ms.max(word.start_ms + 40) as f64,
+                    cursor_idx,
+                    cursor_idx + len,
+                ));
+                cursor_idx += len;
+            }
+        }
+
+        let mut wave_pos: f32 = -3.4;
+        for (si, &(s_ms, e_ms, c0, c1)) in segs.iter().enumerate() {
+            if effective_ms_f < s_ms {
+                if si == 0 {
+                    let pre = ((effective_ms_f - (s_ms - 220.0)) / 220.0).clamp(0.0, 1.0) as f32;
+                    wave_pos = -3.4 + 3.4 * pre;
+                } else {
+                    let prev_e = segs[si - 1].1;
+                    let prev_c = segs[si - 1].3 as f32;
+                    let gap = (s_ms - prev_e).max(1.0);
+                    let gp = ((effective_ms_f - prev_e) / gap).clamp(0.0, 1.0) as f32;
+                    wave_pos = prev_c + ((c0 as f32) - prev_c) * gp;
+                }
+                break;
+            } else if effective_ms_f <= e_ms {
+                let frac = ((effective_ms_f - s_ms) / (e_ms - s_ms).max(1.0)).clamp(0.0, 1.0)
+                    as f32;
+                wave_pos = (c0 as f32) + ((c1 - c0) as f32) * frac;
+                break;
+            } else {
+                // Smooth post-word tail ramp instead of snapping +4 chars in 1 frame
+                let tail = ((effective_ms_f - e_ms) / 220.0).clamp(0.0, 1.0) as f32;
+                wave_pos = (c1 as f32) + 4.2 * tail;
+            }
+        }
+        wave_pos
+    }
+
+    fn step_lyrics_physics(&mut self, dt_s: f32) {
+        let Some(lyrics) = &self.current_lyrics else {
+            return;
+        };
+        if lyrics.synced_lines.is_empty() {
+            return;
+        }
+        let effective_ms_f = (self.display_pos_ms + lyrics.offset_ms as f64).max(0.0);
+        let effective_ms = effective_ms_f as u64;
+        let active_idx = lyrics
+            .synced_lines
+            .iter()
+            .rposition(|l| effective_ms >= l.start_ms)
+            .unwrap_or(0);
+
+        // 1. Critically-damped spring physics for smooth rising lyrics column (scaled to viewport!)
+        let m = self.lyrics_metrics();
+        let heights = Self::estimate_line_heights(lyrics, m);
+        let y_before: f32 = heights[..active_idx].iter().sum();
+        let target_y = m.anchor_y - y_before;
+        if !self.lyrics_scroll_init {
+            self.lyrics_scroll_y = target_y;
+            self.lyrics_scroll_vel = 0.0;
+            self.lyrics_scroll_init = true;
+        } else {
+            let stiffness = 115.0f32;
+            let damping = 20.5f32;
+            let accel = (target_y - self.lyrics_scroll_y) * stiffness
+                - self.lyrics_scroll_vel * damping;
+            self.lyrics_scroll_vel += accel * dt_s;
+            self.lyrics_scroll_y += self.lyrics_scroll_vel * dt_s;
+        }
+
+        // 2. Smooth per-line focus bloom/dimming (zero 1-frame opacity snap!)
+        let blend = 1.0 - (-dt_s * 10.5).exp();
+        let start = active_idx.saturating_sub(9);
+        let end = (active_idx + 10).min(lyrics.synced_lines.len());
+        for i in start..end {
+            let target_f = if i == active_idx { 1.0 } else { 0.0 };
+            let entry = self.lyrics_line_focus.entry(i).or_insert(target_f);
+            *entry += (target_f - *entry) * blend;
+        }
+
+        // 3. Low-pass smoothed liquid wave cursor across active line (works for syllable & line-synced!)
+        let active_line = &lyrics.synced_lines[active_idx];
+        if !active_line.is_instrumental {
+            let next_start = lyrics.synced_lines.get(active_idx + 1).map(|l| l.start_ms);
+            let target_wave =
+                Self::compute_target_wave_pos(active_line, next_start, effective_ms_f);
+            if self.lyrics_wave_line != Some(active_idx) {
+                self.lyrics_wave_line = Some(active_idx);
+                self.lyrics_wave_pos = target_wave.min(-3.0);
+            } else {
+                let w_blend = 1.0 - (-dt_s * 18.0).exp();
+                self.lyrics_wave_pos += (target_wave - self.lyrics_wave_pos) * w_blend;
+            }
+        }
+    }
+
+    fn start_playback_ticker(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            let interval_ms = this
+                .read_with(cx, |view, _| if view.lyrics_open { 8 } else { 16 })
+                .unwrap_or(16);
+            cx.background_executor()
+                .timer(Duration::from_millis(interval_ms))
+                .await;
+            let keep_going = this.update(cx, |view, cx| {
+                let now = Instant::now();
+                let dt_s = now.duration_since(view.last_tick).as_secs_f32().clamp(0.001, 0.05);
+                let dt_ms = (dt_s as f64) * 1000.0;
+                view.last_tick = now;
+
+                if view.lyrics_open {
+                    view.anim_time_s += dt_s;
+                }
+
+                if view.audio.take_finished() {
+                    if view.repeat {
+                        if let Some(cur) = view.current_track.clone() {
+                            view.play_track(cur, None, cx);
+                        }
+                    } else {
+                        view.position_ms = 0;
+                        view.display_pos_ms = 0.0;
+                        view.is_playing = false;
+                        view.play_next(cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                let mut needs_redraw = view.lyrics_open;
+                if view.is_playing && !view.seeking && view.audio.has_track() {
+                    view.display_pos_ms += dt_ms;
+                    let hw_ms = view.audio.position_ms() as f64;
+                    let diff = hw_ms - view.display_pos_ms;
+                    if diff.abs() > 140.0 {
+                        view.display_pos_ms = hw_ms;
+                    } else {
+                        view.display_pos_ms += diff * 0.05;
+                    }
+                    view.position_ms = view.display_pos_ms.max(0.0) as u64;
+                    needs_redraw = true;
+                }
+
+                if view.lyrics_open {
+                    view.step_lyrics_physics(dt_s);
+                }
+
+                if needs_redraw {
+                    cx.notify();
+                }
+            });
+            if keep_going.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let text = msg.into();
+        self.toast = Some((text.clone(), is_error));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some((cur, _)) = &view.toast {
+                    if cur == &text {
+                        view.toast = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ─── API Actions ────────────────────────────────────────────────────────────
+
     fn load_wrapped(&mut self, period: &'static str, cx: &mut Context<Self>) {
         self.wrapped_period = period;
         self.wrapped_loading = true;
@@ -533,12 +926,15 @@ impl HomeView {
             let _ = this.update(cx, |view, cx| {
                 view.wrapped_loading = false;
                 if let Ok(wrapped) = res {
-                    for t in &wrapped.top_tracks {
-                        if let Some(url) = &t.cover_url {
-                            view.ensure_image_loaded(url, cx);
-                        }
-                    }
+                    let urls: Vec<String> = wrapped
+                        .top_tracks
+                        .iter()
+                        .filter_map(|t| t.cover_url.clone())
+                        .collect();
                     view.wrapped_data = Some(wrapped);
+                    for u in urls {
+                        view.ensure_image_loaded(&u, false, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -579,9 +975,10 @@ impl HomeView {
     }
 
     fn open_playlist(&mut self, playlist_id: String, cx: &mut Context<Self>) {
-        self.active_tab = NavTab::Library;
-        self.lyrics_open = false;
-        self.selected_library = LibrarySelection::Playlist(playlist_id.clone());
+        self.navigate(Page::Playlist(playlist_id), cx);
+    }
+
+    fn fetch_playlist_contents(&mut self, playlist_id: String, cx: &mut Context<Self>) {
         self.playlist_loading = true;
         cx.notify();
 
@@ -596,7 +993,7 @@ impl HomeView {
                 view.playlist_loading = false;
                 if let Ok((pl, items)) = result {
                     if let Some(url) = &pl.cover_url {
-                        view.ensure_image_loaded(url, cx);
+                        view.ensure_image_loaded(url, false, cx);
                     }
                     let tracks: Vec<ApiTrack> = items.iter().map(|i| i.track.clone()).collect();
                     view.preload_track_covers(&tracks, cx);
@@ -658,9 +1055,8 @@ impl HomeView {
                     view.playlists.retain(|p| p.id != playlist_id);
                     view.active_playlist = None;
                     view.active_playlist_items.clear();
-                    view.selected_library = LibrarySelection::LikedSongs;
                     view.show_toast("Playlist deleted", false, cx);
-                    cx.notify();
+                    view.navigate(Page::Library, cx);
                 }
                 Err(e) => view.show_toast(e, true, cx),
             });
@@ -809,8 +1205,7 @@ impl HomeView {
                 let done = this
                     .update(cx, |view, cx| match job_res {
                         Ok(job) => {
-                            let finished =
-                                job.status == "completed" || job.status == "failed";
+                            let finished = job.status == "completed" || job.status == "failed";
                             let target_pid = job.target_playlist_id.clone();
                             let status = job.status.clone();
                             view.import_job = Some(job);
@@ -827,7 +1222,6 @@ impl HomeView {
                         Err(_) => true,
                     })
                     .unwrap_or(true);
-
                 if done {
                     break;
                 }
@@ -862,7 +1256,7 @@ impl HomeView {
                     Ok(updated) => {
                         view.user = updated;
                         view.ensure_user_avatar_loaded(cx);
-                        view.show_toast("Profile & preferences saved", false, cx);
+                        view.show_toast("Changes saved", false, cx);
                     }
                     Err(e) => view.show_toast(e, true, cx),
                 }
@@ -929,10 +1323,10 @@ impl HomeView {
                             return true;
                         }
                         match res {
-                            Ok(Some(_state)) => {
+                            Ok(Some(_)) => {
                                 view.yt_connected = true;
                                 view.yt_auth_challenge = None;
-                                view.show_toast("YouTube connected for playback!", false, cx);
+                                view.show_toast("YouTube Music connected", false, cx);
                                 cx.notify();
                                 true
                             }
@@ -946,7 +1340,6 @@ impl HomeView {
                         }
                     })
                     .unwrap_or(true);
-
                 if done {
                     break;
                 }
@@ -963,13 +1356,24 @@ impl HomeView {
         cx.notify();
     }
 
-    fn play_track(&mut self, track: ApiTrack, new_queue: Option<Vec<ApiTrack>>, cx: &mut Context<Self>) {
+    // ─── Playback & Lyrics ──────────────────────────────────────────────────────
+
+    fn play_track(
+        &mut self,
+        track: ApiTrack,
+        new_queue: Option<Vec<ApiTrack>>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(q) = new_queue {
             self.queue = q;
         }
         if let Some(url) = &track.cover_url {
-            self.ensure_image_loaded(url, cx);
+            self.ensure_image_loaded(url, true, cx);
         }
+
+        // Update local deduplicated Recently Played immediately
+        self.recent_tracks.retain(|t| t.id != track.id);
+        self.recent_tracks.insert(0, track.clone());
 
         self.play_request_id = self.play_request_id.wrapping_add(1);
         let req_id = self.play_request_id;
@@ -983,6 +1387,11 @@ impl HomeView {
         self.audio_loading = true;
         self.is_playing = false;
         self.position_ms = 0;
+        self.display_pos_ms = 0.0;
+        self.lyrics_scroll_init = false;
+        self.lyrics_line_focus.clear();
+        self.lyrics_wave_line = None;
+        self.lyrics_wave_pos = -3.0;
         self.last_tick = Instant::now();
         self.current_lyrics = None;
         self.lyrics_error = None;
@@ -998,21 +1407,15 @@ impl HomeView {
                 None => youtube::find_youtube_video_id(&track_for_yt)?,
             };
             match youtube::resolve_and_download_audio(&vid, &quality) {
-                Ok((resolved, bytes)) => Ok::<_, String>((
-                    vid,
-                    resolved.duration_ms,
-                    resolved.is_partial_preview,
-                    bytes,
-                )),
+                Ok((resolved, bytes)) => Ok::<_, String>((vid, resolved.duration_ms, bytes)),
                 Err(yt_err) => {
-                    // Only fall back to Loom server if YouTube completely failed
                     if let Ok(srv) =
                         api::resolve_track_stream(&token_for_fallback, &tid_for_fallback, &quality)
                     {
                         if let Ok(srv_bytes) =
                             youtube::download_direct_url(&srv.url, srv.headers.as_ref())
                         {
-                            return Ok::<_, String>((vid, 0, false, srv_bytes));
+                            return Ok::<_, String>((vid, 0, srv_bytes));
                         }
                     }
                     Err(yt_err)
@@ -1031,7 +1434,7 @@ impl HomeView {
                 }
                 view.audio_loading = false;
                 match res {
-                    Ok((vid, stream_dur_ms, _is_partial, bytes)) => {
+                    Ok((vid, stream_dur_ms, bytes)) => {
                         view.video_id_cache.insert(track_id.clone(), vid);
                         if let Some(cur) = &mut view.current_track {
                             if cur.duration_ms == 0 && stream_dur_ms > 0 {
@@ -1041,6 +1444,7 @@ impl HomeView {
                         view.audio.load_and_play(bytes, volume);
                         view.is_playing = true;
                         view.position_ms = 0;
+                        view.display_pos_ms = 0.0;
                         view.last_tick = Instant::now();
 
                         cx.background_executor()
@@ -1078,6 +1482,10 @@ impl HomeView {
                         if view.current_track.as_ref().map(|t| t.id.as_str()) == Some(tid.as_str())
                         {
                             view.current_lyrics = Some(lyrics);
+                            view.lyrics_scroll_init = false;
+                            view.lyrics_line_focus.clear();
+                            view.lyrics_wave_line = None;
+                            view.lyrics_wave_pos = -3.4;
                         }
                     }
                     Err(e) => view.lyrics_error = Some(e),
@@ -1099,8 +1507,7 @@ impl HomeView {
                 .and_then(|c| self.queue.iter().position(|t| t.id == c.id))
                 .unwrap_or(0);
             let salt = self.last_tick.elapsed().subsec_nanos() as usize;
-            let pick = (cur_idx + 1 + (salt % (self.queue.len() - 1))) % self.queue.len();
-            pick
+            (cur_idx + 1 + (salt % (self.queue.len() - 1))) % self.queue.len()
         } else if let Some(cur) = &self.current_track {
             self.queue
                 .iter()
@@ -1117,6 +1524,7 @@ impl HomeView {
     fn play_prev(&mut self, cx: &mut Context<Self>) {
         if self.position_ms > 3000 {
             self.position_ms = 0;
+            self.display_pos_ms = 0.0;
             self.audio.seek(0);
             cx.notify();
             return;
@@ -1135,6 +1543,26 @@ impl HomeView {
         };
         let prev = self.queue[prev_idx].clone();
         self.play_track(prev, None, cx);
+    }
+
+    fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if self.audio_loading {
+            return;
+        }
+        if let Some(cur) = self.current_track.clone() {
+            if !self.audio.has_track() {
+                self.play_track(cur, None, cx);
+            } else if self.is_playing {
+                self.audio.pause();
+                self.is_playing = false;
+                cx.notify();
+            } else {
+                self.audio.play();
+                self.is_playing = true;
+                self.last_tick = Instant::now();
+                cx.notify();
+            }
+        }
     }
 
     fn toggle_like(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
@@ -1176,6 +1604,8 @@ impl HomeView {
             let dur = track.duration_ms.max(1);
             let target_ms = ((dur as f64) * (frac as f64)).round() as u64;
             self.position_ms = target_ms;
+            self.display_pos_ms = target_ms as f64;
+            self.lyrics_wave_line = None;
             self.audio.seek(target_ms);
             self.last_tick = Instant::now();
             cx.notify();
@@ -1215,6 +1645,8 @@ impl HomeView {
         cx.notify();
     }
 
+    // ─── Shared UI Primitives (ObjectFit::Cover Squares, Zero Wrapping, Domed Squircles) ─
+
     fn render_cover(&self, cover_url: Option<&str>, size_px: f32, radius_px: f32) -> gpui::Div {
         let cached = cover_url.and_then(|u| self.image_cache.get(u)).cloned();
         div()
@@ -1229,6 +1661,7 @@ impl HomeView {
             .child(if let Some(image) = cached {
                 img(image)
                     .size(px(size_px))
+                    .object_fit(ObjectFit::Cover)
                     .rounded(px(radius_px))
                     .into_any_element()
             } else {
@@ -1245,12 +1678,42 @@ impl HomeView {
                     .justify_center()
                     .child(
                         svg()
-                            .path("icons/loom-white.svg")
-                            .size(px((size_px * 0.42).max(16.0)))
-                            .text_color(color_alpha(0xFFFFFFCC)),
+                            .path("icons/music-notes.svg")
+                            .size(px((size_px * 0.36).max(16.0)))
+                            .text_color(color_alpha(0xFFFFFFDD)),
                     )
                     .into_any_element()
             })
+    }
+
+    /// True 1:1 square Liked Songs artwork using ObjectFit::Cover (never letterboxed 16:9!)
+    fn render_liked_art(&self, size_px: f32, radius_px: f32, heart_px: f32) -> gpui::Div {
+        div()
+            .relative()
+            .size(px(size_px))
+            .flex_shrink_0()
+            .rounded(px(radius_px))
+            .overflow_hidden()
+            .child(
+                img("images/gradient.jpeg")
+                    .size(px(size_px))
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(px(radius_px)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path("icons/heart.svg")
+                            .size(px(heart_px))
+                            .text_color(color(TEXT_ON_BRAND)),
+                    ),
+            )
     }
 
     fn render_user_avatar(&self, size_px: f32) -> gpui::Div {
@@ -1283,6 +1746,7 @@ impl HomeView {
             .child(if let Some(image) = cached {
                 img(image)
                     .size(px(size_px))
+                    .object_fit(ObjectFit::Cover)
                     .rounded_full()
                     .into_any_element()
             } else {
@@ -1295,7 +1759,7 @@ impl HomeView {
             })
     }
 
-    fn render_domed_primary_btn(
+    fn render_primary_btn(
         &self,
         id: &'static str,
         label: impl Into<gpui::SharedString>,
@@ -1304,12 +1768,12 @@ impl HomeView {
         let label_s: gpui::SharedString = label.into();
         div()
             .id(id)
-            .h(px(36.0))
+            .h(px(38.0))
             .px(px(16.0))
             .rounded(px(12.0))
             .bg(linear_gradient(
                 180.0,
-                linear_color_stop(color(0xF6966F), 0.0),
+                linear_color_stop(color(0xF6956E), 0.0),
                 linear_color_stop(color(BRAND_PRIMARY), 1.0),
             ))
             .border_1()
@@ -1317,7 +1781,7 @@ impl HomeView {
             .shadow(vec![
                 make_inset_shadow(0xFFFFFF, 0.34, 1.5, 2.5),
                 make_inset_shadow(0x9E3D18, 0.16, -1.5, 2.5),
-                make_shadow(BRAND_PRIMARY, 0.28, 3.0, 10.0),
+                make_shadow(BRAND_PRIMARY, 0.26, 3.0, 10.0),
             ])
             .hover(|s| {
                 s.bg(linear_gradient(
@@ -1326,6 +1790,7 @@ impl HomeView {
                     linear_color_stop(color(BRAND_HOVER), 1.0),
                 ))
             })
+            .active(|s| s.opacity(0.92))
             .flex()
             .flex_row()
             .items_center()
@@ -1336,12 +1801,13 @@ impl HomeView {
                 d.child(
                     svg()
                         .path(icon)
-                        .size(px(13.0))
+                        .size(px(14.0))
                         .text_color(color(TEXT_ON_BRAND)),
                 )
             })
             .child(
                 div()
+                    .whitespace_nowrap()
                     .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(color(TEXT_ON_BRAND))
@@ -1349,7 +1815,7 @@ impl HomeView {
             )
     }
 
-    fn render_domed_secondary_btn(
+    fn render_secondary_btn(
         &self,
         id: &'static str,
         label: impl Into<gpui::SharedString>,
@@ -1358,21 +1824,22 @@ impl HomeView {
         let label_s: gpui::SharedString = label.into();
         div()
             .id(id)
-            .h(px(36.0))
+            .h(px(38.0))
             .px(px(14.0))
             .rounded(px(12.0))
             .bg(linear_gradient(
                 180.0,
                 linear_color_stop(color(BG_WHITE), 0.0),
-                linear_color_stop(color(0xF7F3EE), 1.0),
+                linear_color_stop(color(0xF5F5F8), 1.0),
             ))
             .border_1()
             .border_color(color(BORDER_DEFAULT))
             .shadow(vec![
                 make_inset_shadow(0xFFFFFF, 0.9, 1.0, 2.0),
-                make_shadow(0x181512, 0.05, 1.5, 5.0),
+                make_shadow(0x111114, 0.04, 1.5, 4.0),
             ])
-            .hover(|s| s.bg(color(BG_SUBTLE)).border_color(color(0xD8CFC5)))
+            .hover(|s| s.bg(color(BG_SUBTLE)).border_color(color(0xD0D0DA)))
+            .active(|s| s.opacity(0.92))
             .flex()
             .flex_row()
             .items_center()
@@ -1383,12 +1850,13 @@ impl HomeView {
                 d.child(
                     svg()
                         .path(icon)
-                        .size(px(13.0))
+                        .size(px(14.0))
                         .text_color(color(TEXT_SECONDARY)),
                 )
             })
             .child(
                 div()
+                    .whitespace_nowrap()
                     .text_size(px(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(color(TEXT_PRIMARY))
@@ -1396,153 +1864,267 @@ impl HomeView {
             )
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_items: [(NavTab, &str, &str); 4] = [
-            (NavTab::Home, "Home", "icons/home.svg"),
-            (NavTab::Search, "Search", "icons/search.svg"),
-            (NavTab::Library, "Library", "icons/library.svg"),
-            (NavTab::Wrapped, "Wrapped", "icons/wrapped.svg"),
+    // ─── Unified 52px Top Bar (Always Present, Even on Live Lyrics!) ────────────
+
+    fn render_top_bar(&self, dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let nav_items: [(Page, &str, &str, &str); 4] = [
+            (Page::Home, "Home", "icons/home.svg", "icons/home-outline.svg"),
+            (Page::Search, "Search", "icons/search.svg", "icons/search.svg"),
+            (
+                Page::Library,
+                "Library",
+                "icons/library.svg",
+                "icons/library-outline.svg",
+            ),
+            (
+                Page::Wrapped,
+                "Wrapped",
+                "icons/wrapped.svg",
+                "icons/wrapped-outline.svg",
+            ),
         ];
 
-        let pill_index = if self.lyrics_open {
-            None
-        } else {
-            self.active_tab.top_index()
-        };
+        let pill_index = if dark { None } else { self.page.top_nav_index() };
+        let can_back = self.lyrics_open || self.nav_pos > 0;
+        let can_fwd = !self.lyrics_open && self.nav_pos + 1 < self.nav_history.len();
         let display_name = self
             .user
             .display_name
             .clone()
             .unwrap_or_else(|| self.user.username.clone());
-        let on_settings = !self.lyrics_open && self.active_tab == NavTab::Settings;
+        let on_settings = !dark && self.page == Page::Settings;
 
         div()
-            .h(px(56.0))
+            .h(px(52.0))
             .w_full()
             .flex_shrink_0()
-            .bg(color(BG_WHITE))
-            .border_b_1()
-            .border_color(color(BORDER_SUBTLE))
-            .px(px(16.0))
+            .bg(if dark {
+                color_alpha(0x00000000)
+            } else {
+                color(BG_WHITE)
+            })
+            .when(!dark, |d| d.border_b_1().border_color(color(BORDER_SUBTLE)))
+            .pl(px(14.0))
+            .pr(px(8.0))
             .flex()
             .flex_row()
             .items_center()
-            // Brand (Left)
+            // Left: Brand + Real Back/Forward Page History
             .child(
                 div()
-                    .id("top-brand")
-                    .h(px(36.0))
-                    .px(px(8.0))
-                    .rounded(px(10.0))
+                    .h_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(color(BG_ALABASTER)))
-                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                        this.lyrics_open = false;
-                        this.active_tab = NavTab::Home;
-                        cx.notify();
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/loom.svg")
-                            .size(px(24.0))
-                            .text_color(color(BRAND_PRIMARY)),
-                    )
-                    .child(
+                    .gap(px(8.0))
+                    .child(if dark {
                         div()
-                            .text_size(px(16.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(color(TEXT_PRIMARY))
-                            .child("Loom"),
-                    ),
+                            .id("lyrics-back-pill")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(color_alpha(0xFFFFFF16))
+                            .hover(|s| s.bg(color_alpha(0xFFFFFF26)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.set_lyrics_open(false, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/chevron-down.svg")
+                                    .size(px(14.0))
+                                    .text_color(color(TEXT_ON_BRAND)),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(color(TEXT_ON_BRAND))
+                                    .child("Back"),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("top-brand")
+                                    .h(px(34.0))
+                                    .px(px(8.0))
+                                    .rounded(px(10.0))
+                                    .hover(|s| s.bg(color(BG_ALABASTER)))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.navigate(Page::Home, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/loom.svg")
+                                            .size(px(22.0))
+                                            .text_color(color(BRAND_PRIMARY)),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(px(15.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(color(TEXT_PRIMARY))
+                                            .child("Loom"),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(color(BORDER_SUBTLE)))
+                            .child(
+                                div()
+                                    .id("nav-back")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .when(can_back, |d| {
+                                        d.hover(|s| s.bg(color(BG_SUBTLE))).cursor_pointer()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.go_back(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/chevron-left.svg")
+                                            .size(px(14.0))
+                                            .text_color(if can_back {
+                                                color(TEXT_PRIMARY)
+                                            } else {
+                                                color(0xD0D0DA)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("nav-fwd")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .when(can_fwd, |d| {
+                                        d.hover(|s| s.bg(color(BG_SUBTLE))).cursor_pointer()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.go_forward(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/chevron-right.svg")
+                                            .size(px(14.0))
+                                            .text_color(if can_fwd {
+                                                color(TEXT_PRIMARY)
+                                            } else {
+                                                color(0xD0D0DA)
+                                            }),
+                                    ),
+                            )
+                            .into_any_element()
+                    }),
             )
-            // Drag Spacer 1 (only empty space drags window!)
+            // Drag Spacer 1
             .child(
                 div()
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
-            // Center Segmented Nav (Home, Search, Library, Wrapped — NO Lyrics tab!)
-            .child(
-                div()
-                    .relative()
-                    .h(px(38.0))
-                    .p(px(3.0))
-                    .rounded(px(13.0))
-                    .bg(color(BG_SUBTLE))
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .when_some(pill_index, |d, idx| {
-                        let target_x = (idx as f32) * 96.0;
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(3.0))
-                                .left(px(3.0))
-                                .w(px(96.0))
-                                .h(px(30.0))
-                                .rounded(px(10.0))
-                                .bg(color(BG_WHITE))
-                                .shadow(vec![make_shadow(0x181512, 0.08, 1.5, 5.0)])
-                                .with_spring(
-                                    "top-nav-pill",
-                                    SpringAnimation::new(SpringConfig::new(420.0, 32.0, 1.0))
-                                        .to(target_x),
-                                    |el, x| el.left(px(3.0 + x)),
-                                ),
-                        )
-                    })
-                    .children(nav_items.into_iter().map(|(tab, label, icon)| {
-                        let is_active = !self.lyrics_open && self.active_tab == tab;
-                        div()
-                            .id(ElementId::Name(format!("nav-{label}").into()))
-                            .relative()
-                            .w(px(96.0))
-                            .h(px(30.0))
-                            .rounded(px(10.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.lyrics_open = false;
-                                this.active_tab = tab;
-                                if tab == NavTab::Wrapped && this.wrapped_data.is_none() {
-                                    this.load_wrapped(this.wrapped_period, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(svg().path(icon).size(px(13.0)).text_color(if is_active {
-                                color(BRAND_PRIMARY)
-                            } else {
-                                color(TEXT_MUTED)
-                            }))
-                            .child(
+            // Center Segmented Nav (clean open drag space during Lyrics Theater)
+            .when(!dark, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .h(px(36.0))
+                        .p(px(3.0))
+                        .rounded(px(12.0))
+                        .bg(color(BG_SUBTLE))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .when_some(pill_index, |nav, idx| {
+                            let target_x = (idx as f32) * 94.0;
+                            nav.child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(if is_active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_active {
-                                        color(TEXT_PRIMARY)
-                                    } else {
-                                        color(TEXT_SECONDARY)
-                                    })
-                                    .child(label),
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .left(px(3.0))
+                                    .w(px(94.0))
+                                    .h(px(30.0))
+                                    .rounded(px(9.0))
+                                    .bg(color(BG_WHITE))
+                                    .shadow(vec![make_shadow(0x111114, 0.08, 1.5, 5.0)])
+                                    .with_spring(
+                                        "top-nav-pill",
+                                        SpringAnimation::new(SpringConfig::new(420.0, 32.0, 1.0))
+                                            .to(target_x),
+                                        |el, x| el.left(px(3.0 + x)),
+                                    ),
                             )
-                    })),
-            )
+                        })
+                        .children(nav_items.into_iter().enumerate().map(
+                            |(idx, (target_page, label, active_icon, idle_icon))| {
+                                let is_active = pill_index == Some(idx);
+                                div()
+                                    .id(ElementId::Name(format!("nav-{label}").into()))
+                                    .relative()
+                                    .w(px(94.0))
+                                    .h(px(30.0))
+                                    .rounded(px(9.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.navigate(target_page.clone(), cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(if is_active { active_icon } else { idle_icon })
+                                            .size(px(14.0))
+                                            .text_color(if is_active {
+                                                color(BRAND_PRIMARY)
+                                            } else {
+                                                color(TEXT_MUTED)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_active {
+                                                color(TEXT_PRIMARY)
+                                            } else {
+                                                color(TEXT_SECONDARY)
+                                            })
+                                            .child(label),
+                                    )
+                            },
+                        )),
+                )
+            })
             // Drag Spacer 2
             .child(
                 div()
@@ -1550,68 +2132,74 @@ impl HomeView {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
-            // Account / Settings Pill + Divider + Inline Window Controls (pixel-aligned!)
+            // Right: Account/Settings Pill (in light mode) + Always-Present Window Controls (─ ▢ ×)
             .child(
                 div()
                     .h_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id("top-profile-btn")
-                            .h(px(36.0))
-                            .pl(px(5.0))
-                            .pr(px(11.0))
-                            .rounded_full()
-                            .bg(if on_settings {
-                                color(BRAND_TINT)
-                            } else {
-                                color(BG_ALABASTER)
-                            })
-                            .border_1()
-                            .border_color(if on_settings {
-                                color(BRAND_PEACH)
-                            } else {
-                                color(BORDER_SUBTLE)
-                            })
-                            .hover(|s| s.bg(color(BG_SUBTLE)).border_color(color(BORDER_DEFAULT)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.lyrics_open = false;
-                                this.active_tab = NavTab::Settings;
-                                cx.notify();
-                            }))
-                            .child(self.render_user_avatar(26.0))
-                            .child(
-                                div()
-                                    .max_w(px(110.0))
-                                    .overflow_hidden()
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child(display_name),
-                            )
-                            .child(
-                                svg()
-                                    .path("icons/settings.svg")
-                                    .size(px(13.0))
-                                    .text_color(if on_settings {
-                                        color(BRAND_PRIMARY)
-                                    } else {
-                                        color(TEXT_MUTED)
-                                    }),
-                            ),
-                    )
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(color(BORDER_SUBTLE)))
+                    .gap(px(8.0))
+                    .when(!dark, |d| {
+                        d.child(
+                            div()
+                                .id("top-profile-btn")
+                                .h(px(34.0))
+                                .pl(px(4.0))
+                                .pr(px(10.0))
+                                .rounded_full()
+                                .bg(if on_settings {
+                                    color(BRAND_TINT)
+                                } else {
+                                    color(BG_ALABASTER)
+                                })
+                                .border_1()
+                                .border_color(if on_settings {
+                                    color(BRAND_PEACH)
+                                } else {
+                                    color(BORDER_SUBTLE)
+                                })
+                                .hover(|s| {
+                                    s.bg(color(BG_SUBTLE)).border_color(color(BORDER_DEFAULT))
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.navigate(Page::Settings, cx);
+                                }))
+                                .child(self.render_user_avatar(24.0))
+                                .child(
+                                    div()
+                                        .max_w(px(108.0))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child(display_name),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/settings.svg")
+                                        .size(px(13.5))
+                                        .text_color(if on_settings {
+                                            color(BRAND_PRIMARY)
+                                        } else {
+                                            color(TEXT_MUTED)
+                                        }),
+                                ),
+                        )
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(color(BORDER_SUBTLE)))
+                    })
                     .child(self.window_chrome.clone()),
             )
     }
+
+    // ─── Crisp Single-Line Track Row (Zero Multi-Line Wrapping!) ────────────────
 
     fn render_track_row(
         &self,
@@ -1644,7 +2232,7 @@ impl HomeView {
 
         div()
             .id(ElementId::Name(format!("{id_prefix}-{idx}").into()))
-            .h(px(58.0))
+            .h(px(56.0))
             .w_full()
             .px(px(12.0))
             .rounded(px(12.0))
@@ -1668,26 +2256,36 @@ impl HomeView {
             .on_click(cx.listener(move |this, _ev, _win, cx| {
                 this.play_track(track_play.clone(), Some(queue.clone()), cx);
             }))
+            // Index or Playing Icon
             .child(
                 div()
                     .w(px(24.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(if is_current {
-                        color(BRAND_PRIMARY)
-                    } else {
-                        color(TEXT_MUTED)
-                    })
                     .child(if is_current && self.is_playing {
-                        "▸".to_string()
+                        svg()
+                            .path("icons/play.svg")
+                            .size(px(11.0))
+                            .text_color(color(BRAND_PRIMARY))
+                            .into_any_element()
                     } else {
-                        format!("{}", idx + 1)
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if is_current {
+                                color(BRAND_PRIMARY)
+                            } else {
+                                color(TEXT_MUTED)
+                            })
+                            .child(format!("{}", idx + 1))
+                            .into_any_element()
                     }),
             )
-            .child(self.render_cover(cover_url.as_deref(), 40.0, 9.0))
+            // Square 1:1 Cover
+            .child(self.render_cover(cover_url.as_deref(), 40.0, 8.0))
+            // Title + Artist (Strictly Single Line Ellipsis)
             .child(
                 div()
                     .flex_1()
@@ -1697,6 +2295,10 @@ impl HomeView {
                     .gap(px(2.0))
                     .child(
                         div()
+                            .w_full()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .text_size(px(13.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if is_current {
@@ -1704,31 +2306,39 @@ impl HomeView {
                             } else {
                                 color(TEXT_PRIMARY)
                             })
-                            .overflow_hidden()
                             .child(title),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .text_size(px(12.0))
                             .text_color(color(TEXT_SECONDARY))
-                            .overflow_hidden()
                             .child(artist),
                     ),
             )
+            // Album Column (Strictly Single Line Ellipsis — NEVER wraps to 3 lines!)
             .when(!album.is_empty(), |d| {
                 d.child(
                     div()
-                        .w(px(170.0))
+                        .w(px(190.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .overflow_hidden()
+                        .text_ellipsis()
                         .text_size(px(12.0))
                         .text_color(color(TEXT_MUTED))
                         .child(album),
                 )
             })
+            // Like Button
             .child(
                 div()
                     .id(ElementId::Name(format!("{id_prefix}-like-{idx}").into()))
                     .size(px(30.0))
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .hover(|s| s.bg(color(BG_HOVER)))
                     .flex()
@@ -1739,18 +2349,27 @@ impl HomeView {
                         cx.stop_propagation();
                         this.toggle_like(track_like.clone(), cx);
                     }))
-                    .child(svg().path("icons/heart.svg").size(px(14.0)).text_color(
-                        if is_liked {
-                            color(BRAND_PRIMARY)
-                        } else {
-                            color(0xC9BFB5)
-                        },
-                    )),
+                    .child(
+                        svg()
+                            .path(if is_liked {
+                                "icons/heart.svg"
+                            } else {
+                                "icons/heart-outline.svg"
+                            })
+                            .size(px(14.5))
+                            .text_color(if is_liked {
+                                color(BRAND_PRIMARY)
+                            } else {
+                                color(TEXT_MUTED)
+                            }),
+                    ),
             )
+            // Add or Remove Button
             .child(if let Some(item_id) = removable_item_id {
                 div()
                     .id(ElementId::Name(format!("{id_prefix}-rem-{idx}").into()))
                     .size(px(30.0))
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .hover(|s| s.bg(color(0xFEE2E2)))
                     .flex()
@@ -1764,7 +2383,7 @@ impl HomeView {
                     .child(
                         svg()
                             .path("icons/trash.svg")
-                            .size(px(13.0))
+                            .size(px(14.0))
                             .text_color(color(TEXT_MUTED)),
                     )
                     .into_any_element()
@@ -1772,6 +2391,7 @@ impl HomeView {
                 div()
                     .id(ElementId::Name(format!("{id_prefix}-add-{idx}").into()))
                     .size(px(30.0))
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .hover(|s| s.bg(color(BG_HOVER)))
                     .flex()
@@ -1790,9 +2410,11 @@ impl HomeView {
                     )
                     .into_any_element()
             })
+            // Duration
             .child(
                 div()
                     .w(px(44.0))
+                    .flex_shrink_0()
                     .flex()
                     .justify_end()
                     .text_size(px(12.0))
@@ -1801,7 +2423,9 @@ impl HomeView {
             )
     }
 
-    fn render_home_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // ─── Page 1: Home ───────────────────────────────────────────────────────────
+
+    fn render_home_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self
             .user
             .display_name
@@ -1818,29 +2442,34 @@ impl HomeView {
             .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(30.0))
-            // Editorial Welcome Header
+            .gap(px(32.0))
+            // Header
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_end()
+                    .items_center()
                     .justify_between()
+                    .gap(px(16.0))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(11.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(color(BRAND_PRIMARY))
-                                    .child("LOOM STUDIO"),
+                                    .child("HOME"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(30.0))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(28.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(color(TEXT_PRIMARY))
                                     .child(format!("Welcome back, {name}")),
@@ -1848,51 +2477,49 @@ impl HomeView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(10.0))
                             .child(
-                                self.render_domed_primary_btn(
-                                    "home-play-liked",
-                                    "Play Liked",
+                                self.render_primary_btn(
+                                    "home-quick-play",
+                                    "Quick Play",
                                     Some("icons/play.svg"),
                                 )
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                     if let Some(first) = this
-                                        .liked_tracks
+                                        .recent_tracks
                                         .first()
+                                        .or_else(|| this.liked_tracks.first())
                                         .or_else(|| this.recommendations.first())
-                                        .or_else(|| this.recent_tracks.first())
                                         .cloned()
                                     {
-                                        let q = if !this.liked_tracks.is_empty() {
-                                            this.liked_tracks.clone()
-                                        } else {
+                                        let q = if !this.recommendations.is_empty() {
                                             this.recommendations.clone()
+                                        } else {
+                                            this.recent_tracks.clone()
                                         };
                                         this.play_track(first, Some(q), cx);
                                     } else {
-                                        this.active_tab = NavTab::Search;
-                                        cx.notify();
+                                        this.navigate(Page::Search, cx);
                                     }
                                 })),
                             )
                             .child(
-                                self.render_domed_secondary_btn(
-                                    "home-import-shortcut",
+                                self.render_secondary_btn(
+                                    "home-import-btn",
                                     "Import Playlist",
                                     Some("icons/import.svg"),
                                 )
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
-                                    this.active_tab = NavTab::Library;
-                                    this.selected_library = LibrarySelection::Import;
-                                    cx.notify();
+                                    this.navigate(Page::Import, cx);
                                 })),
                             ),
                     ),
             )
-            // Quick Library Strip
+            // Quick Library Strip (True 1:1 Square Covers + Truncated Titles)
             .child(
                 div()
                     .flex()
@@ -1909,20 +2536,19 @@ impl HomeView {
                                     .text_size(px(17.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(color(TEXT_PRIMARY))
-                                    .child("Your Library"),
+                                    .child("Jump Back In"),
                             )
                             .child(
                                 div()
-                                    .id("home-see-lib")
+                                    .id("home-open-lib")
                                     .text_size(px(12.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(color(BRAND_PRIMARY))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.active_tab = NavTab::Library;
-                                        cx.notify();
+                                        this.navigate(Page::Library, cx);
                                     }))
-                                    .child("Open Library →"),
+                                    .child("All Library →"),
                             ),
                     )
                     .child(
@@ -1931,11 +2557,11 @@ impl HomeView {
                             .flex_row()
                             .flex_wrap()
                             .gap(px(12.0))
-                            // Liked Songs Card
+                            // Liked Songs Tile
                             .child(
                                 div()
-                                    .id("home-card-liked")
-                                    .w(px(230.0))
+                                    .id("home-tile-liked")
+                                    .w(px(244.0))
                                     .h(px(64.0))
                                     .p(px(8.0))
                                     .rounded(px(14.0))
@@ -1951,46 +2577,21 @@ impl HomeView {
                                     .gap(px(12.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.active_tab = NavTab::Library;
-                                        this.selected_library = LibrarySelection::LikedSongs;
-                                        cx.notify();
+                                        this.navigate(Page::LikedSongs, cx);
                                     }))
+                                    .child(self.render_liked_art(46.0, 10.0, 18.0))
                                     .child(
                                         div()
-                                            .relative()
-                                            .size(px(46.0))
-                                            .rounded(px(10.0))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                img("images/gradient.jpeg")
-                                                    .size(px(46.0))
-                                                    .rounded(px(10.0)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .inset_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/heart.svg")
-                                                            .size(px(18.0))
-                                                            .text_color(color(TEXT_ON_BRAND)),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
                                                     .text_size(px(13.5))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(color(TEXT_PRIMARY))
@@ -1998,6 +2599,7 @@ impl HomeView {
                                             )
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .text_size(px(11.5))
                                                     .text_color(color(TEXT_MUTED))
                                                     .child(format!(
@@ -2012,7 +2614,7 @@ impl HomeView {
                                             ),
                                     ),
                             )
-                            // Up to 3 user playlists
+                            // User Playlists Tiles (up to 3)
                             .children(self.playlists.iter().take(3).enumerate().map(|(i, pl)| {
                                 let pid = pl.id.clone();
                                 let pname = pl.name.clone();
@@ -2020,7 +2622,7 @@ impl HomeView {
                                 let vis = if pl.is_public { "Public" } else { "Private" };
                                 div()
                                     .id(ElementId::Name(format!("home-pl-{i}").into()))
-                                    .w(px(230.0))
+                                    .w(px(244.0))
                                     .h(px(64.0))
                                     .p(px(8.0))
                                     .rounded(px(14.0))
@@ -2048,14 +2650,17 @@ impl HomeView {
                                             .gap(px(2.0))
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
                                                     .text_size(px(13.5))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(color(TEXT_PRIMARY))
-                                                    .overflow_hidden()
                                                     .child(pname),
                                             )
                                             .child(
                                                 div()
+                                                    .whitespace_nowrap()
                                                     .text_size(px(11.5))
                                                     .text_color(color(TEXT_MUTED))
                                                     .child(format!("Playlist • {vis}")),
@@ -2064,7 +2669,7 @@ impl HomeView {
                             })),
                     ),
             )
-            // Recommendations Row (GET /me/recommendations)
+            // Picked For You (5-Card Square Album Grid)
             .when(!self.recommendations.is_empty(), |d| {
                 d.child(
                     div()
@@ -2076,7 +2681,7 @@ impl HomeView {
                                 .text_size(px(17.0))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(color(TEXT_PRIMARY))
-                                .child("Picked for you"),
+                                .child("Picked For You"),
                         )
                         .child(
                             div()
@@ -2093,7 +2698,7 @@ impl HomeView {
                                         let cov = track.cover_url.clone();
                                         div()
                                             .id(ElementId::Name(format!("home-rec-{i}").into()))
-                                            .w(px(184.0))
+                                            .w(px(188.0))
                                             .p(px(10.0))
                                             .rounded(px(16.0))
                                             .bg(color(BG_ALABASTER))
@@ -2103,7 +2708,7 @@ impl HomeView {
                                                 s.bg(color(BG_WHITE))
                                                     .border_color(color(BORDER_DEFAULT))
                                                     .shadow(vec![make_shadow(
-                                                        0x181512, 0.08, 6.0, 18.0,
+                                                        0x111114, 0.08, 6.0, 18.0,
                                                     )])
                                             })
                                             .flex()
@@ -2111,31 +2716,34 @@ impl HomeView {
                                             .gap(px(10.0))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.play_track(
-                                                    t_play.clone(),
-                                                    Some(q.clone()),
-                                                    cx,
-                                                );
+                                                this.play_track(t_play.clone(), Some(q.clone()), cx);
                                             }))
-                                            .child(self.render_cover(cov.as_deref(), 162.0, 12.0))
+                                            .child(self.render_cover(cov.as_deref(), 166.0, 12.0))
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(2.0))
                                                     .child(
                                                         div()
+                                                            .w_full()
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
                                                             .text_size(px(13.5))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(color(TEXT_PRIMARY))
-                                                            .overflow_hidden()
                                                             .child(title),
                                                     )
                                                     .child(
                                                         div()
+                                                            .w_full()
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
                                                             .text_size(px(12.0))
                                                             .text_color(color(TEXT_MUTED))
-                                                            .overflow_hidden()
                                                             .child(artist),
                                                     ),
                                             )
@@ -2144,7 +2752,7 @@ impl HomeView {
                         ),
                 )
             })
-            // Recently Played
+            // Deduplicated Recently Played
             .child(
                 div()
                     .flex()
@@ -2172,17 +2780,16 @@ impl HomeView {
                                 div()
                                     .text_size(px(13.5))
                                     .text_color(color(TEXT_SECONDARY))
-                                    .child("Your listening history will appear here once you play a track."),
+                                    .child("Play a track to start building your recent history."),
                             )
                             .child(
-                                self.render_domed_secondary_btn(
+                                self.render_secondary_btn(
                                     "home-empty-search",
                                     "Explore Search",
                                     Some("icons/search.svg"),
                                 )
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
-                                    this.active_tab = NavTab::Search;
-                                    cx.notify();
+                                    this.navigate(Page::Search, cx);
                                 })),
                             )
                             .into_any_element()
@@ -2208,7 +2815,9 @@ impl HomeView {
             )
     }
 
-    fn render_search_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // ─── Page 2: Search (Pixel-Aligned Input + Button!) ─────────────────────────
+
+    fn render_search_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let target_pl_name = self
             .playlists
             .get(self.add_target_playlist_idx % self.playlists.len().max(1))
@@ -2242,6 +2851,7 @@ impl HomeView {
                             div()
                                 .id("search-target-pl")
                                 .h(px(32.0))
+                                .max_w(px(260.0))
                                 .px(px(12.0))
                                 .rounded_full()
                                 .bg(color(BG_ALABASTER))
@@ -2263,12 +2873,16 @@ impl HomeView {
                                 }))
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_size(px(12.0))
                                         .text_color(color(TEXT_MUTED))
                                         .child("+ adds to:"),
                                 )
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
                                         .text_size(px(12.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(color(BRAND_PRIMARY))
@@ -2277,9 +2891,10 @@ impl HomeView {
                         )
                     }),
             )
-            // Search Input + Button
+            // Pixel-Aligned Search Input + Search Button (both exactly 44px high!)
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2291,7 +2906,7 @@ impl HomeView {
                     }))
                     .child(div().flex_1().child(self.search_input.clone()))
                     .child(
-                        self.render_domed_primary_btn(
+                        self.render_primary_btn(
                             "search-submit",
                             if self.search_loading {
                                 "Searching..."
@@ -2301,7 +2916,7 @@ impl HomeView {
                             Some("icons/search.svg"),
                         )
                         .h(px(44.0))
-                        .px(px(20.0))
+                        .px(px(22.0))
                         .on_click(cx.listener(|this, _ev, _win, cx| {
                             this.run_search(cx);
                         })),
@@ -2322,24 +2937,23 @@ impl HomeView {
             })
             .child(if self.search_results.is_empty() {
                 div()
-                    .py(px(48.0))
+                    .py(px(56.0))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
                         svg()
                             .path("icons/search.svg")
-                            .size(px(28.0))
-                            .text_color(color(0xD5CCC2)),
+                            .size(px(30.0))
+                            .text_color(color(0xD2D2DC)),
                     )
                     .child(
                         div()
                             .text_size(px(14.0))
                             .text_color(color(TEXT_MUTED))
                             .child(if self.last_query.is_empty() {
-                                "Search across Loom's multi-source catalog — press Enter to search."
-                                    .to_string()
+                                "Search millions of tracks — press Enter to search.".to_string()
                             } else {
                                 format!("No results found for \"{}\".", self.last_query)
                             }),
@@ -2364,11 +2978,9 @@ impl HomeView {
             })
     }
 
-    fn render_library_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on_overview = self.selected_library == LibrarySelection::Overview;
-        let on_liked = self.selected_library == LibrarySelection::LikedSongs;
-        let on_import = self.selected_library == LibrarySelection::Import;
+    // ─── Page 3: Library Gallery (All 1:1 Square Artwork!) ──────────────────────
 
+    fn render_library_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w_full()
             .max_w(px(1140.0))
@@ -2384,112 +2996,47 @@ impl HomeView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(if on_overview {
+                    .child(
+                        div()
+                            .text_size(px(26.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child("Library"),
+                    )
+                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
-                                div()
-                                    .id("lib-pill-all")
-                                    .h(px(34.0))
-                                    .px(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(color(BRAND_PRIMARY))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_ON_BRAND))
-                                            .child("All"),
-                                    ),
+                                self.render_secondary_btn(
+                                    "lib-import-btn",
+                                    "Import Playlist",
+                                    Some("icons/import.svg"),
+                                )
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.navigate(Page::Import, cx);
+                                })),
                             )
                             .child(
-                                div()
-                                    .id("lib-pill-liked")
-                                    .h(px(34.0))
-                                    .px(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(color(BG_SUBTLE))
-                                    .hover(|s| s.bg(color(BG_HOVER)))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.selected_library = LibrarySelection::LikedSongs;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child("Liked Songs"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("lib-pill-import")
-                                    .h(px(34.0))
-                                    .px(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(color(BG_SUBTLE))
-                                    .hover(|s| s.bg(color(BG_HOVER)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.selected_library = LibrarySelection::Import;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/import.svg")
-                                            .size(px(13.0))
-                                            .text_color(color(TEXT_SECONDARY)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child("Import"),
-                                    ),
-                            )
-                            .into_any_element()
-                    } else {
-                        self.render_domed_secondary_btn(
-                            "lib-back-btn",
-                            "Back to Library",
-                            Some("icons/chevron-left.svg"),
-                        )
-                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                            this.selected_library = LibrarySelection::Overview;
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                    })
-                    .child(
-                        self.render_domed_primary_btn(
-                            "lib-toggle-new",
-                            if self.show_new_playlist {
-                                "Cancel"
-                            } else {
-                                "Create Playlist"
-                            },
-                            Some("icons/plus.svg"),
-                        )
-                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                            this.show_new_playlist = !this.show_new_playlist;
-                            cx.notify();
-                        })),
+                                self.render_primary_btn(
+                                    "lib-new-pl-btn",
+                                    if self.show_new_playlist {
+                                        "Cancel"
+                                    } else {
+                                        "Create Playlist"
+                                    },
+                                    Some("icons/plus.svg"),
+                                )
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.show_new_playlist = !this.show_new_playlist;
+                                    cx.notify();
+                                })),
+                            ),
                     ),
             )
+            // Inline New Playlist Bar (Pixel-Aligned!)
             .when(self.show_new_playlist, |d| {
                 d.child(
                     div()
@@ -2509,7 +3056,7 @@ impl HomeView {
                         }))
                         .child(div().flex_1().child(self.new_playlist_input.clone()))
                         .child(
-                            self.render_domed_primary_btn(
+                            self.render_primary_btn(
                                 "lib-create-pl-submit",
                                 if self.creating_playlist {
                                     "Creating..."
@@ -2518,7 +3065,7 @@ impl HomeView {
                                 },
                                 None,
                             )
-                            .h(px(42.0))
+                            .h(px(44.0))
                             .px(px(20.0))
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 this.create_playlist(cx);
@@ -2526,12 +3073,14 @@ impl HomeView {
                         ),
                 )
             })
-            .child(if on_overview {
+            // Square Gallery Grid
+            .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .gap(px(22.0))
+                    // Liked Songs 1:1 Square Tile
                     .child(
                         div()
                             .id("lib-card-liked")
@@ -2541,43 +3090,26 @@ impl HomeView {
                             .gap(px(10.0))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.selected_library = LibrarySelection::LikedSongs;
-                                cx.notify();
+                                this.navigate(Page::LikedSongs, cx);
                             }))
                             .child(
                                 div()
-                                    .relative()
-                                    .size(px(176.0))
                                     .rounded(px(18.0))
-                                    .overflow_hidden()
                                     .shadow(vec![make_shadow(BRAND_PRIMARY, 0.22, 6.0, 20.0)])
-                                    .child(
-                                        img("images/gradient.jpeg")
-                                            .size(px(176.0))
-                                            .rounded(px(18.0)),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                svg()
-                                                    .path("icons/heart.svg")
-                                                    .size(px(54.0))
-                                                    .text_color(color(TEXT_ON_BRAND)),
-                                            ),
-                                    ),
+                                    .child(self.render_liked_art(176.0, 18.0, 56.0)),
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
                                             .text_size(px(14.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(color(TEXT_PRIMARY))
@@ -2585,6 +3117,7 @@ impl HomeView {
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(12.0))
                                             .text_color(color(TEXT_MUTED))
                                             .child(format!(
@@ -2599,58 +3132,7 @@ impl HomeView {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("lib-card-import")
-                            .w(px(176.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.selected_library = LibrarySelection::Import;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .size(px(176.0))
-                                    .rounded(px(18.0))
-                                    .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
-                                    .hover(|s| {
-                                        s.bg(color(BG_SUBTLE)).border_color(color(BORDER_DEFAULT))
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path("icons/import.svg")
-                                            .size(px(42.0))
-                                            .text_color(color(BRAND_PRIMARY)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child("Import Playlist"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Spotify, Deezer, YT..."),
-                                    ),
-                            ),
-                    )
+                    // User Playlists 1:1 Square Tiles
                     .children(self.playlists.iter().enumerate().map(|(i, pl)| {
                         let pid = pl.id.clone();
                         let pname = pl.name.clone();
@@ -2674,76 +3156,62 @@ impl HomeView {
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
                                             .text_size(px(14.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(color(TEXT_PRIMARY))
-                                            .overflow_hidden()
                                             .child(pname),
                                     )
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(12.0))
                                             .text_color(color(TEXT_MUTED))
                                             .child(format!("Playlist • {vis}")),
                                     ),
                             )
-                    }))
-                    .into_any_element()
-            } else if on_liked {
-                self.render_liked_songs_page(cx).into_any_element()
-            } else if on_import {
-                self.render_import_panel(cx).into_any_element()
-            } else {
-                self.render_playlist_page(cx).into_any_element()
-            })
+                    })),
+            )
     }
+
+    // ─── Page 4: Liked Songs Dedicated Page ─────────────────────────────────────
 
     fn render_liked_songs_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let queue = self.liked_tracks.clone();
         div()
+            .w_full()
+            .max_w(px(1100.0))
+            .mx_auto()
+            .px(px(32.0))
+            .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(24.0))
+            .gap(px(26.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_end()
-                    .gap(px(22.0))
+                    .gap(px(24.0))
                     .child(
                         div()
-                            .relative()
-                            .size(px(136.0))
                             .rounded(px(20.0))
-                            .overflow_hidden()
-                            .shadow(vec![make_shadow(BRAND_PRIMARY, 0.25, 8.0, 24.0)])
-                            .child(
-                                img("images/gradient.jpeg")
-                                    .size(px(136.0))
-                                    .rounded(px(20.0)),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path("icons/heart.svg")
-                                            .size(px(46.0))
-                                            .text_color(color(TEXT_ON_BRAND)),
-                                    ),
-                            ),
+                            .shadow(vec![make_shadow(BRAND_PRIMARY, 0.26, 8.0, 24.0)])
+                            .child(self.render_liked_art(148.0, 20.0, 52.0)),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
@@ -2769,7 +3237,7 @@ impl HomeView {
                             )
                             .child(
                                 div().pt(px(4.0)).child(
-                                    self.render_domed_primary_btn(
+                                    self.render_primary_btn(
                                         "liked-play-all",
                                         "Play All",
                                         Some("icons/play.svg"),
@@ -2796,7 +3264,7 @@ impl HomeView {
                     .border_color(color(BORDER_SUBTLE))
                     .text_size(px(13.5))
                     .text_color(color(TEXT_MUTED))
-                    .child("Tap the heart on any track to build your Liked Songs collection.")
+                    .child("Tap the heart on any track to save it to Liked Songs.")
                     .into_any_element()
             } else {
                 div()
@@ -2810,10 +3278,15 @@ impl HomeView {
             })
     }
 
+    // ─── Page 5: Real Dedicated Playlist Page ───────────────────────────────────
+
     fn render_playlist_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.playlist_loading {
             return div()
-                .py(px(48.0))
+                .w_full()
+                .py(px(80.0))
+                .flex()
+                .justify_center()
                 .text_size(px(14.0))
                 .text_color(color(TEXT_MUTED))
                 .child("Loading playlist...")
@@ -2821,10 +3294,13 @@ impl HomeView {
         }
         let Some(pl) = &self.active_playlist else {
             return div()
-                .py(px(48.0))
+                .w_full()
+                .py(px(80.0))
+                .flex()
+                .justify_center()
                 .text_size(px(14.0))
                 .text_color(color(TEXT_MUTED))
-                .child("Select a playlist from the left sidebar.")
+                .child("Playlist not found.")
                 .into_any_element();
         };
 
@@ -2841,24 +3317,30 @@ impl HomeView {
         let pid_del = pl.id.clone();
 
         div()
+            .w_full()
+            .max_w(px(1100.0))
+            .mx_auto()
+            .px(px(32.0))
+            .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(24.0))
+            .gap(px(26.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_end()
-                    .gap(px(22.0))
+                    .gap(px(24.0))
                     .child(
                         div()
                             .rounded(px(20.0))
-                            .shadow(vec![make_shadow(0x181512, 0.14, 8.0, 24.0)])
-                            .child(self.render_cover(cover_url, 136.0, 20.0)),
+                            .shadow(vec![make_shadow(0x111114, 0.14, 8.0, 24.0)])
+                            .child(self.render_cover(cover_url, 148.0, 20.0)),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(7.0))
@@ -2878,7 +3360,7 @@ impl HomeView {
                                     .child(
                                         div()
                                             .id("pl-toggle-vis")
-                                            .px(px(8.0))
+                                            .px(px(9.0))
                                             .py(px(2.0))
                                             .rounded_full()
                                             .bg(color(BG_SUBTLE))
@@ -2890,15 +3372,15 @@ impl HomeView {
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.toggle_active_playlist_public(cx);
                                             }))
-                                            .child(if pl.is_public {
-                                                "Public"
-                                            } else {
-                                                "Private"
-                                            }),
+                                            .child(if pl.is_public { "Public" } else { "Private" }),
                                     ),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .text_size(px(28.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(color(TEXT_PRIMARY))
@@ -2907,6 +3389,10 @@ impl HomeView {
                             .when_some(pl.description.clone().filter(|s| !s.is_empty()), |d, desc| {
                                 d.child(
                                     div()
+                                        .w_full()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
                                         .text_size(px(13.0))
                                         .text_color(color(TEXT_SECONDARY))
                                         .child(desc),
@@ -2934,7 +3420,7 @@ impl HomeView {
                                     .items_center()
                                     .gap(px(10.0))
                                     .child(
-                                        self.render_domed_primary_btn(
+                                        self.render_primary_btn(
                                             "pl-play-all",
                                             "Play All",
                                             Some("icons/play.svg"),
@@ -2949,7 +3435,7 @@ impl HomeView {
                                         })),
                                     )
                                     .child(
-                                        self.render_domed_secondary_btn(
+                                        self.render_secondary_btn(
                                             "pl-delete",
                                             "Delete",
                                             Some("icons/trash.svg"),
@@ -2979,14 +3465,13 @@ impl HomeView {
                             .child("This playlist is empty. Search for tracks and click + to add them."),
                     )
                     .child(
-                        self.render_domed_secondary_btn(
+                        self.render_secondary_btn(
                             "pl-empty-search",
                             "Add Tracks",
                             Some("icons/search.svg"),
                         )
                         .on_click(cx.listener(|this, _ev, _win, cx| {
-                            this.active_tab = NavTab::Search;
-                            cx.notify();
+                            this.navigate(Page::Search, cx);
                         })),
                     )
                     .into_any_element()
@@ -3010,12 +3495,18 @@ impl HomeView {
             .into_any_element()
     }
 
-    fn render_import_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // ─── Page 6: Import Playlist Dedicated Page ─────────────────────────────────
+
+    fn render_import_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .max_w(px(620.0))
+            .w_full()
+            .max_w(px(680.0))
+            .mx_auto()
+            .px(px(32.0))
+            .py(px(32.0))
             .flex()
             .flex_col()
-            .gap(px(18.0))
+            .gap(px(20.0))
             .child(
                 div()
                     .flex()
@@ -3039,12 +3530,12 @@ impl HomeView {
                         div()
                             .text_size(px(13.5))
                             .text_color(color(TEXT_SECONDARY))
-                            .child("Paste a public playlist link from Spotify, Deezer, YouTube, SoundCloud, or Apple Music. Loom matches every track automatically."),
+                            .child("Paste a public link from Spotify, Deezer, YouTube, SoundCloud, or Apple Music."),
                     ),
             )
             .child(
                 div()
-                    .p(px(20.0))
+                    .p(px(22.0))
                     .rounded(px(18.0))
                     .bg(color(BG_ALABASTER))
                     .border_1()
@@ -3081,19 +3572,21 @@ impl HomeView {
                             .child(self.import_name_input.clone()),
                     )
                     .child(
-                        self.render_domed_primary_btn(
-                            "import-start-btn",
-                            if self.import_loading {
-                                "Starting import..."
-                            } else {
-                                "Import Playlist"
-                            },
-                            Some("icons/import.svg"),
-                        )
-                        .h(px(40.0))
-                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                            this.start_import_playlist(cx);
-                        })),
+                        div().pt(px(4.0)).child(
+                            self.render_primary_btn(
+                                "import-start-btn",
+                                if self.import_loading {
+                                    "Starting import..."
+                                } else {
+                                    "Import Playlist"
+                                },
+                                Some("icons/import.svg"),
+                            )
+                            .h(px(42.0))
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.start_import_playlist(cx);
+                            })),
+                        ),
                     ),
             )
             .when_some(self.import_error.clone(), |d, err| {
@@ -3139,10 +3632,7 @@ impl HomeView {
                                         .text_size(px(13.5))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(color(TEXT_PRIMARY))
-                                        .child(format!(
-                                            "Importing from {} ({})",
-                                            job.platform, job.status
-                                        )),
+                                        .child(format!("{} ({})", job.platform, job.status)),
                                 )
                                 .child(
                                     div()
@@ -3181,7 +3671,9 @@ impl HomeView {
             })
     }
 
-    fn render_wrapped_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // ─── Page 7: Wrapped ────────────────────────────────────────────────────────
+
+    fn render_wrapped_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let periods: [(&'static str, &'static str); 5] = [
             ("7d", "7 Days"),
             ("30d", "30 Days"),
@@ -3199,7 +3691,6 @@ impl HomeView {
             .flex()
             .flex_col()
             .gap(px(26.0))
-            // Header + Period selector
             .child(
                 div()
                     .flex()
@@ -3213,10 +3704,10 @@ impl HomeView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(11.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(color(BRAND_PRIMARY))
-                                    .child("LISTENING INSIGHTS"),
+                                    .child("INSIGHTS"),
                             )
                             .child(
                                 div()
@@ -3231,8 +3722,6 @@ impl HomeView {
                             .p(px(3.0))
                             .rounded(px(12.0))
                             .bg(color(BG_SUBTLE))
-                            .border_1()
-                            .border_color(color(BORDER_SUBTLE))
                             .flex()
                             .flex_row()
                             .gap(px(2.0))
@@ -3249,7 +3738,7 @@ impl HomeView {
                                         color_alpha(0x00000000)
                                     })
                                     .when(active, |d| {
-                                        d.shadow(vec![make_shadow(0x181512, 0.06, 1.0, 4.0)])
+                                        d.shadow(vec![make_shadow(0x111114, 0.06, 1.0, 4.0)])
                                     })
                                     .flex()
                                     .items_center()
@@ -3260,6 +3749,7 @@ impl HomeView {
                                     }))
                                     .child(
                                         div()
+                                            .whitespace_nowrap()
                                             .text_size(px(12.5))
                                             .font_weight(if active {
                                                 gpui::FontWeight::SEMIBOLD
@@ -3290,17 +3780,12 @@ impl HomeView {
                     .peak_listening_hour
                     .map(|h| format!("{h:02}:00"))
                     .unwrap_or_else(|| "—".to_string());
-                let max_artist_plays = w
-                    .top_artists
-                    .first()
-                    .map(|a| a.plays.max(1))
-                    .unwrap_or(1);
+                let max_artist_plays = w.top_artists.first().map(|a| a.plays.max(1)).unwrap_or(1);
 
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(24.0))
-                    // 4 KPI Cards
                     .child(
                         div()
                             .flex()
@@ -3342,13 +3827,11 @@ impl HomeView {
                                 }),
                             ),
                     )
-                    // 2-column Top Artists + Top Tracks
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap(px(20.0))
-                            // Top Artists
                             .child(
                                 div()
                                     .flex_1()
@@ -3371,7 +3854,7 @@ impl HomeView {
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(color(TEXT_MUTED))
-                                            .child("Play a few tracks to see your top artists.")
+                                            .child("Play tracks to populate your top artists.")
                                             .into_any_element()
                                     } else {
                                         div()
@@ -3393,6 +3876,9 @@ impl HomeView {
                                                             .justify_between()
                                                             .child(
                                                                 div()
+                                                                    .whitespace_nowrap()
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
                                                                     .text_size(px(13.0))
                                                                     .font_weight(
                                                                         gpui::FontWeight::SEMIBOLD,
@@ -3402,6 +3888,7 @@ impl HomeView {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .text_size(px(12.0))
                                                                     .text_color(color(TEXT_MUTED))
                                                                     .child(format!(
@@ -3429,7 +3916,6 @@ impl HomeView {
                                             .into_any_element()
                                     }),
                             )
-                            // Top Tracks
                             .child(
                                 div()
                                     .flex_1()
@@ -3469,6 +3955,7 @@ impl HomeView {
                                                         .child(
                                                             div()
                                                                 .w(px(18.0))
+                                                                .flex_shrink_0()
                                                                 .text_size(px(12.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
@@ -3485,16 +3972,19 @@ impl HomeView {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
+                                                                .whitespace_nowrap()
+                                                                .overflow_hidden()
+                                                                .text_ellipsis()
                                                                 .text_size(px(13.0))
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
                                                                 .text_color(color(TEXT_PRIMARY))
-                                                                .overflow_hidden()
                                                                 .child(t.title.clone()),
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .text_size(px(12.0))
                                                                 .text_color(color(TEXT_MUTED))
                                                                 .child(format!("{} plays", t.plays)),
@@ -3516,7 +4006,9 @@ impl HomeView {
             })
     }
 
-    fn render_settings_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // ─── Page 8: Real Tabbed Settings Studio ────────────────────────────────────
+
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let email = self
             .user
             .email
@@ -3524,12 +4016,12 @@ impl HomeView {
             .unwrap_or_else(|| "No email linked".to_string());
         let qualities = [("low", "Low"), ("medium", "Medium"), ("high", "High")];
         let sections: [(SettingsSection, &str, &str); 4] = [
-            (SettingsSection::Account, "Account", "icons/settings.svg"),
-            (SettingsSection::Playback, "Playback", "icons/play.svg"),
+            (SettingsSection::Account, "Account", "icons/user.svg"),
+            (SettingsSection::Playback, "Playback", "icons/sliders.svg"),
             (
                 SettingsSection::Integrations,
                 "Integrations",
-                "icons/sliders.svg",
+                "icons/youtube.svg",
             ),
             (SettingsSection::Devices, "Devices", "icons/devices.svg"),
         ];
@@ -3544,10 +4036,10 @@ impl HomeView {
             .flex_row()
             .items_start()
             .gap(px(28.0))
-            // Left Clean Neutral Section Sidebar
+            // Left Sidebar
             .child(
                 div()
-                    .w(px(220.0))
+                    .w(px(224.0))
                     .flex_shrink_0()
                     .p(px(12.0))
                     .rounded(px(18.0))
@@ -3597,7 +4089,7 @@ impl HomeView {
                                 this.settings_section = sec;
                                 cx.notify();
                             }))
-                            .child(svg().path(icon).size(px(13.0)).text_color(if active {
+                            .child(svg().path(icon).size(px(14.0)).text_color(if active {
                                 color(BRAND_PRIMARY)
                             } else {
                                 color(TEXT_MUTED)
@@ -3625,10 +4117,10 @@ impl HomeView {
                             .border_t_1()
                             .border_color(color(BORDER_SUBTLE))
                             .child(
-                                self.render_domed_secondary_btn(
+                                self.render_secondary_btn(
                                     "settings-sidebar-signout",
                                     "Sign out",
-                                    None,
+                                    Some("icons/sign-out.svg"),
                                 )
                                 .w_full()
                                 .on_click(cx.listener(|_this, _ev, _win, cx| {
@@ -3637,304 +4129,291 @@ impl HomeView {
                             ),
                     ),
             )
-            // Right Pure-White Settings Panel
+            // Right Section Panel (Renders ONLY the active section!)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(22.0))
-                    .child(
-                        div()
-                            .text_size(px(24.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(color(TEXT_PRIMARY))
-                            .child(match self.settings_section {
-                                SettingsSection::Account => "Account",
-                                SettingsSection::Playback => "Playback",
-                                SettingsSection::Integrations => "Integrations",
-                                SettingsSection::Devices => "Devices",
-                            }),
-                    )
-            // Profile Card
-            .child(
-                div()
-                    .p(px(22.0))
-                    .rounded(px(18.0))
-                    .bg(color(BG_ALABASTER))
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(16.0))
-                            .child(self.render_user_avatar(62.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(17.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child(
-                                                self.user
-                                                    .display_name
-                                                    .clone()
-                                                    .unwrap_or_else(|| self.user.username.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child(format!("@{} • {}", self.user.username, email)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(14.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child("Display Name"),
-                                    )
-                                    .child(self.settings_display_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child("Username"),
-                                    )
-                                    .child(self.settings_username.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
+                    .gap(px(20.0))
+                    .child(match self.settings_section {
+                        SettingsSection::Account => div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(20.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Bio"),
-                            )
-                            .child(self.settings_bio.clone()),
-                    )
-                    // Public profile + Audio quality
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child("Public Profile"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Allow friends to discover your profile and public playlists."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-toggle-public")
-                                    .w(px(44.0))
-                                    .h(px(24.0))
-                                    .p(px(2.0))
-                                    .rounded_full()
-                                    .bg(if self.settings_is_public {
-                                        color(BRAND_PRIMARY)
-                                    } else {
-                                        color(0xD6CFC7)
-                                    })
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_end()
-                                    .when(!self.settings_is_public, |d| d.justify_start())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.settings_is_public = !this.settings_is_public;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(20.0))
-                                            .rounded_full()
-                                            .bg(color(BG_WHITE))
-                                            .shadow(vec![make_shadow(0x181512, 0.14, 1.0, 3.0)]),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child("Audio Quality"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Preferred streaming bitrate across devices."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p(px(3.0))
-                                    .rounded(px(10.0))
-                                    .bg(color(BG_SUBTLE))
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(2.0))
-                                    .children(qualities.into_iter().map(|(val, label)| {
-                                        let active = self.settings_audio_quality == val;
-                                        div()
-                                            .id(ElementId::Name(format!("qual-{val}").into()))
-                                            .h(px(28.0))
-                                            .px(px(12.0))
-                                            .rounded(px(8.0))
-                                            .bg(if active {
-                                                color(BG_WHITE)
-                                            } else {
-                                                color_alpha(0x00000000)
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.settings_audio_quality = val.to_string();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(if active {
-                                                        gpui::FontWeight::SEMIBOLD
-                                                    } else {
-                                                        gpui::FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(if active {
-                                                        color(TEXT_PRIMARY)
-                                                    } else {
-                                                        color(TEXT_SECONDARY)
-                                                    })
-                                                    .child(label),
-                                            )
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pt(px(4.0))
-                            .flex()
-                            .justify_end()
-                            .child(
-                                self.render_domed_primary_btn(
-                                    "settings-save-btn",
-                                    if self.settings_saving {
-                                        "Saving..."
-                                    } else {
-                                        "Save Changes"
-                                    },
-                                    Some("icons/check.svg"),
-                                )
-                                .on_click(cx.listener(|this, _ev, _win, cx| {
-                                    this.save_settings(cx);
-                                })),
-                            ),
-                    ),
-            )
-            // Connected Accounts & Devices
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .p(px(18.0))
-                            .rounded(px(16.0))
-                            .bg(color(BG_ALABASTER))
-                            .border_1()
-                            .border_color(color(BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
+                                    .text_size(px(22.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(color(TEXT_PRIMARY))
-                                    .child("Connected Accounts"),
+                                    .child("Account"),
                             )
-                            // YouTube Music Playback Connection (ANDROID_VR + TVHTML5 OAuth2)
                             .child(
                                 div()
-                                    .p(px(12.0))
-                                    .rounded(px(12.0))
-                                    .bg(color(BG_WHITE))
+                                    .p(px(22.0))
+                                    .rounded(px(18.0))
+                                    .bg(color(BG_ALABASTER))
                                     .border_1()
                                     .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(16.0))
+                                            .child(self.render_user_avatar(60.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .text_size(px(17.0))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .child(
+                                                                self.user
+                                                                    .display_name
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| {
+                                                                        self.user.username.clone()
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(color(TEXT_MUTED))
+                                                            .child(format!(
+                                                                "@{} • {}",
+                                                                self.user.username, email
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(14.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(TEXT_SECONDARY))
+                                                            .child("Display Name"),
+                                                    )
+                                                    .child(self.settings_display_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(TEXT_SECONDARY))
+                                                            .child("Username"),
+                                                    )
+                                                    .child(self.settings_username.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(color(TEXT_SECONDARY))
+                                                    .child("Bio"),
+                                            )
+                                            .child(self.settings_bio.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .pt(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .child("Public Profile"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(color(TEXT_MUTED))
+                                                            .child("Allow friends to discover your profile and public playlists."),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-toggle-public")
+                                                    .w(px(44.0))
+                                                    .h(px(24.0))
+                                                    .p(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(if self.settings_is_public {
+                                                        color(BRAND_PRIMARY)
+                                                    } else {
+                                                        color(0xD2D2DC)
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .when(!self.settings_is_public, |d| {
+                                                        d.justify_start()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.settings_is_public =
+                                                            !this.settings_is_public;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .size(px(20.0))
+                                                            .rounded_full()
+                                                            .bg(color(BG_WHITE))
+                                                            .shadow(vec![make_shadow(
+                                                                0x111114, 0.14, 1.0, 3.0,
+                                                            )]),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div().pt(px(4.0)).flex().justify_end().child(
+                                            self.render_primary_btn(
+                                                "settings-save-btn",
+                                                if self.settings_saving {
+                                                    "Saving..."
+                                                } else {
+                                                    "Save Changes"
+                                                },
+                                                Some("icons/check.svg"),
+                                            )
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                this.save_settings(cx);
+                                            })),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p(px(18.0))
+                                    .rounded(px(16.0))
+                                    .bg(color(BG_ALABASTER))
+                                    .border_1()
+                                    .border_color(color(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(color(TEXT_PRIMARY))
+                                            .child("Sign-in Providers"),
+                                    )
+                                    .child(if self.oauth_accounts.is_empty() {
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(color(TEXT_MUTED))
+                                            .child("Signed in with Email & Password.")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .children(self.oauth_accounts.iter().map(|acc| {
+                                                div()
+                                                    .p(px(10.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(color(BG_WHITE))
+                                                    .border_1()
+                                                    .border_color(color(BORDER_SUBTLE))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .child(acc.provider.to_uppercase()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(color(TEXT_MUTED))
+                                                            .child(
+                                                                acc.email
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| {
+                                                                        "Linked".into()
+                                                                    }),
+                                                            ),
+                                                    )
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .into_any_element(),
+
+                        SettingsSection::Playback => div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(20.0))
+                            .child(
+                                div()
+                                    .text_size(px(22.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child("Playback"),
+                            )
+                            .child(
+                                div()
+                                    .p(px(22.0))
+                                    .rounded(px(18.0))
+                                    .bg(color(BG_ALABASTER))
+                                    .border_1()
+                                    .border_color(color(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(18.0))
                                     .child(
                                         div()
                                             .flex()
@@ -3948,36 +4427,178 @@ impl HomeView {
                                                     .gap(px(2.0))
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.0))
+                                                            .text_size(px(14.0))
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                                             .text_color(color(TEXT_PRIMARY))
-                                                            .child("YouTube Music"),
+                                                            .child("Audio Quality"),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.5))
+                                                            .text_size(px(12.0))
                                                             .text_color(color(TEXT_MUTED))
-                                                            .child(if self.yt_connected {
-                                                                "Connected — reliable VR/TV audio"
-                                                            } else {
-                                                                "Optional — boosts stream reliability"
-                                                            }),
+                                                            .child("Preferred audio bitrate when streaming tracks."),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .p(px(3.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(color(BG_SUBTLE))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(2.0))
+                                                    .children(qualities.into_iter().map(
+                                                        |(val, label)| {
+                                                            let active =
+                                                                self.settings_audio_quality == val;
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!("qual-{val}").into(),
+                                                                ))
+                                                                .h(px(30.0))
+                                                                .px(px(14.0))
+                                                                .rounded(px(8.0))
+                                                                .bg(if active {
+                                                                    color(BG_WHITE)
+                                                                } else {
+                                                                    color_alpha(0x00000000)
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _ev, _win, cx| {
+                                                                        this.settings_audio_quality =
+                                                                            val.to_string();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.5))
+                                                                        .font_weight(if active {
+                                                                            gpui::FontWeight::SEMIBOLD
+                                                                        } else {
+                                                                            gpui::FontWeight::MEDIUM
+                                                                        })
+                                                                        .text_color(if active {
+                                                                            color(TEXT_PRIMARY)
+                                                                        } else {
+                                                                            color(TEXT_SECONDARY)
+                                                                        })
+                                                                        .child(label),
+                                                                )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div().flex().justify_end().child(
+                                            self.render_primary_btn(
+                                                "settings-save-pb",
+                                                if self.settings_saving {
+                                                    "Saving..."
+                                                } else {
+                                                    "Save Quality"
+                                                },
+                                                Some("icons/check.svg"),
+                                            )
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                this.save_settings(cx);
+                                            })),
+                                        ),
+                                    ),
+                            )
+                            .into_any_element(),
+
+                        SettingsSection::Integrations => div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(20.0))
+                            .child(
+                                div()
+                                    .text_size(px(22.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child("Integrations"),
+                            )
+                            .child(
+                                div()
+                                    .p(px(22.0))
+                                    .rounded(px(18.0))
+                                    .bg(color(BG_ALABASTER))
+                                    .border_1()
+                                    .border_color(color(BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(16.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .size(px(40.0))
+                                                            .rounded(px(11.0))
+                                                            .bg(color(0xFEE2E2))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                svg()
+                                                                    .path("icons/youtube.svg")
+                                                                    .size(px(20.0))
+                                                                    .text_color(color(0xDC2626)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(14.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .child("YouTube Music"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(color(TEXT_MUTED))
+                                                                    .child(if self.yt_connected {
+                                                                        "Connected — authenticated TVHTML5 + VisionOS"
+                                                                    } else {
+                                                                        "Optional — full playback works without login; connect for extra reliability"
+                                                                    }),
+                                                            ),
                                                     ),
                                             )
                                             .child(if self.yt_connected {
-                                                self.render_domed_secondary_btn(
+                                                self.render_secondary_btn(
                                                     "yt-disconnect-btn",
                                                     "Disconnect",
                                                     None,
                                                 )
-                                                .h(px(30.0))
-                                                .px(px(10.0))
                                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                                     this.disconnect_youtube(cx);
                                                 }))
                                                 .into_any_element()
                                             } else {
-                                                self.render_domed_primary_btn(
+                                                self.render_primary_btn(
                                                     "yt-connect-btn",
                                                     if self.yt_auth_loading {
                                                         "Starting..."
@@ -3986,8 +4607,6 @@ impl HomeView {
                                                     },
                                                     None,
                                                 )
-                                                .h(px(30.0))
-                                                .px(px(12.0))
                                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                                     this.start_youtube_connect(cx);
                                                 }))
@@ -3998,143 +4617,137 @@ impl HomeView {
                                         let url_open = ch.verification_url.clone();
                                         d.child(
                                             div()
-                                                .p(px(10.0))
-                                                .rounded(px(10.0))
-                                                .bg(color(BRAND_TINT))
+                                                .p(px(14.0))
+                                                .rounded(px(12.0))
+                                                .bg(color(BG_WHITE))
                                                 .border_1()
                                                 .border_color(color(BRAND_PEACH))
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.5))
-                                                        .text_color(color(TEXT_SECONDARY))
-                                                        .child(format!(
-                                                            "Enter this code at {}:",
-                                                            ch.verification_url
-                                                        )),
-                                                )
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
                                                 .child(
                                                     div()
                                                         .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_between()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
                                                         .child(
                                                             div()
-                                                                .text_size(px(18.0))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::BOLD,
-                                                                )
-                                                                .text_color(color(BRAND_PRIMARY))
-                                                                .child(ch.user_code.clone()),
+                                                                .text_size(px(12.0))
+                                                                .text_color(color(TEXT_SECONDARY))
+                                                                .child(format!(
+                                                                    "Enter this code at {}:",
+                                                                    ch.verification_url
+                                                                )),
                                                         )
                                                         .child(
                                                             div()
-                                                                .id("yt-reopen-browser")
-                                                                .text_size(px(11.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
+                                                                .text_size(px(22.0))
+                                                                .font_weight(gpui::FontWeight::BOLD)
                                                                 .text_color(color(BRAND_PRIMARY))
-                                                                .cursor_pointer()
-                                                                .on_click(cx.listener(
-                                                                    move |_this, _ev, _win, _cx| {
-                                                                        let _ = api::open_system_browser(
-                                                                            &url_open,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child("Open page →"),
+                                                                .child(ch.user_code.clone()),
                                                         ),
+                                                )
+                                                .child(
+                                                    self.render_secondary_btn(
+                                                        "yt-reopen-browser",
+                                                        "Open Browser",
+                                                        None,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |_this, _ev, _win, _cx| {
+                                                            let _ = api::open_system_browser(
+                                                                &url_open,
+                                                            );
+                                                        },
+                                                    )),
                                                 ),
                                         )
                                     }),
                             )
-                            .child(if self.oauth_accounts.is_empty() {
+                            .into_any_element(),
+
+                        SettingsSection::Devices => div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(20.0))
+                            .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("Signed in with Email & Password.")
-                                    .into_any_element()
-                            } else {
+                                    .text_size(px(22.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child("Devices"),
+                            )
+                            .child(
                                 div()
+                                    .p(px(20.0))
+                                    .rounded(px(18.0))
+                                    .bg(color(BG_ALABASTER))
+                                    .border_1()
+                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
-                                    .children(self.oauth_accounts.iter().map(|acc| {
+                                    .gap(px(10.0))
+                                    .child(
                                         div()
+                                            .p(px(12.0))
+                                            .rounded(px(12.0))
+                                            .bg(color(BG_WHITE))
+                                            .border_1()
+                                            .border_color(color(BORDER_SUBTLE))
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child(acc.provider.to_uppercase()),
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/devices.svg")
+                                                            .size(px(18.0))
+                                                            .text_color(color(BRAND_PRIMARY)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .child("Windows • Loom Desktop"),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(12.0))
-                                                    .text_color(color(TEXT_MUTED))
-                                                    .child(
-                                                        acc.email
-                                                            .clone()
-                                                            .unwrap_or_else(|| "Linked".into()),
-                                                    ),
-                                            )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .p(px(18.0))
-                            .rounded(px(16.0))
-                            .bg(color(BG_ALABASTER))
-                            .border_1()
-                            .border_color(color(BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child("Loom Connect Devices"),
-                            )
-                            .child(if self.connect_devices.is_empty() {
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(color(TEXT_MUTED))
-                                    .child("This Desktop (Ready)")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(color(SUCCESS))
+                                                    .child("This device"),
+                                            ),
+                                    )
                                     .children(self.connect_devices.iter().map(|dev| {
                                         div()
+                                            .p(px(12.0))
+                                            .rounded(px(12.0))
+                                            .bg(color(BG_WHITE))
+                                            .border_1()
+                                            .border_color(color(BORDER_SUBTLE))
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(13.5))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(color(TEXT_PRIMARY))
                                                     .child(dev.device_name.clone()),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(12.0))
                                                     .text_color(if dev.is_active {
                                                         color(BRAND_PRIMARY)
                                                     } else {
@@ -4146,619 +4759,920 @@ impl HomeView {
                                                         dev.device_type.clone()
                                                     }),
                                             )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    ),
+                                    })),
+                            )
+                            .into_any_element(),
+                    }),
             )
-            // Sign out
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .pt(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(color(TEXT_MUTED))
-                            .child("Loom Desktop • Connected to api.nordicproject.tech"),
-                    )
-                    .child(
-                        self.render_domed_secondary_btn("settings-signout", "Sign out", None)
-                            .on_click(cx.listener(|_this, _ev, _win, cx| {
-                                cx.emit(HomeViewEvent::SignOut);
-                            })),
-                    ),
-            ))
     }
 
-    /// Smooth 60fps progressive two-color syllable lyrics overlay (opened from the player bar only!)
-    fn render_lyrics_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // ─── Dynamic Ambient Live Lyrics View (GPU-Blurred Cover + Spring Line Scroll!) ─
+
+    fn render_lyrics_theater(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(track) = self.current_track.clone() else {
             return div()
                 .size_full()
-                .bg(color(BG_ALABASTER))
+                .bg(color(0x141418))
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(15.0))
-                .text_color(color(TEXT_MUTED))
-                .child("Play a track to view live lyrics.")
+                .flex_col()
+                .child(self.render_top_bar(true, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(15.0))
+                        .text_color(color_alpha(0xFFFFFF99))
+                        .child("Play a track to view live lyrics."),
+                )
                 .into_any_element();
         };
 
         let is_liked = self.liked_ids.contains(&track.id);
         let track_like = track.clone();
-        let pos_ms = self.position_ms as i64;
+        let display_pos_f64 = self.display_pos_ms;
         let dur_ms = track.duration_ms.max(1);
         let progress = (self.position_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+        let vol_ratio = if self.muted { 0.0 } else { self.volume };
+        let ambient_scene = track
+            .cover_url
+            .as_deref()
+            .and_then(|u| self.ambient_cache.get(u))
+            .cloned();
+        let base_rgb = ambient_scene
+            .as_ref()
+            .map(|s| s.base_rgb)
+            .unwrap_or(0x16141A);
+        let t = self.anim_time_s;
+        let anim_rev = self.lyrics_anim_rev;
+
+        let m = self.lyrics_metrics();
+        let vw = self.viewport_w.max(980.0);
+        let vh = self.viewport_h.max(660.0);
+        let orb_base = vw.max(vh * 1.45);
+
+        // 5 continuous 120fps fluid orbital clouds sized proportionally to the full viewport
+        // True center-aligned across the entire screen so fullscreen 1080p/1440p/4K glows edge-to-edge!
+        let orb_motion: [(f32, f32, f32, f32); 5] = [
+            (
+                0.24 + 0.24 * (t * 0.46).sin(),
+                0.26 + 0.28 * (t * 0.37).cos(),
+                orb_base * (0.78 + 0.08 * (t * 0.52).sin()),
+                0.92,
+            ),
+            (
+                0.76 + 0.22 * (t * 0.41 + 1.9).cos(),
+                0.30 + 0.28 * (t * 0.49 + 0.8).sin(),
+                orb_base * (0.82 + 0.09 * (t * 0.45).cos()),
+                0.88,
+            ),
+            (
+                0.32 + 0.28 * (t * 0.35 + 3.5).sin(),
+                0.76 + 0.22 * (t * 0.44 + 2.2).cos(),
+                orb_base * (0.76 + 0.08 * (t * 0.50 + 1.3).sin()),
+                0.86,
+            ),
+            (
+                0.74 + 0.24 * (t * 0.51 + 4.8).cos(),
+                0.74 + 0.24 * (t * 0.39 + 3.7).sin(),
+                orb_base * (0.80 + 0.09 * (t * 0.47 + 2.5).cos()),
+                0.84,
+            ),
+            (
+                0.50 + 0.28 * (t * 0.55 + 2.4).cos(),
+                0.50 + 0.26 * (t * 0.42 + 1.1).sin(),
+                orb_base * (0.72 + 0.07 * (t * 0.36).sin()),
+                0.76,
+            ),
+        ];
 
         div()
+            .relative()
             .size_full()
-            .bg(linear_gradient(
-                145.0,
-                linear_color_stop(color(0x161419), 0.0),
-                linear_color_stop(color(0x21191C), 1.0),
-            ))
-            .flex()
-            .flex_col()
-            // Clean Theater Top Bar
+            .overflow_hidden()
+            .bg(color(base_rgb))
+            // Layer 1: Living 120fps Fluid Album-Art Aurora Mesh (scales cleanly to 1080p/1440p/4K!)
+            .when_some(ambient_scene, |d, scene| {
+                d.children(scene.orbs.into_iter().enumerate().map(|(i, orb_img)| {
+                    let (rx, ry, sz, op) = orb_motion[i % orb_motion.len()];
+                    div()
+                        .absolute()
+                        .left(gpui::relative(rx))
+                        .top(gpui::relative(ry))
+                        .ml(px(-sz * 0.5))
+                        .mt(px(-sz * 0.5))
+                        .size(px(sz))
+                        .overflow_hidden()
+                        .opacity(op)
+                        // Oversize inner img by 16px per side inside overflow_hidden so atlas UV border pixels
+                        // (u=0 / u=1) are clipped completely off-quad (zero GPU texture-atlas seam lines!)
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(-16.0))
+                                .top(px(-16.0))
+                                .size(px(sz + 32.0))
+                                .child(img(orb_img).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                }))
+            })
+            // Layer 2: Subtle vertical depth veil so white lyrics stay razor-legible without dulling motion
             .child(
                 div()
-                    .h(px(52.0))
-                    .w_full()
-                    .px(px(20.0))
+                    .absolute()
+                    .inset_0()
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(color_alpha(0x05040812), 0.0),
+                        linear_color_stop(color_alpha(0x05040834), 1.0),
+                    )),
+            )
+            // Layer 3: Foreground Chrome + Responsive Centered Split Stage
+            .child(
+                div()
+                    .relative()
+                    .size_full()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                svg()
-                                    .path("icons/loom-white.svg")
-                                    .size(px(20.0))
-                                    .text_color(color(BRAND_PRIMARY)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color_alpha(0xFFFFFFCC))
-                                    .child("Loom Lyrics"),
-                            ),
-                    )
+                    .flex_col()
+                    // Same Persistent Top Bar with Crisp Dark Window Controls (─ ▢ ×)!
+                    .child(self.render_top_bar(true, cx))
+                    // Centered Responsive Split Content Stage (fills fullscreen gracefully!)
                     .child(
                         div()
                             .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
-                    .child(
-                        div()
-                            .id("lyrics-close-btn")
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded(px(9.0))
-                            .bg(color_alpha(0xFFFFFF16))
-                            .hover(|s| s.bg(color_alpha(0xFFFFFF28)))
+                            .min_h_0()
+                            .w_full()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.lyrics_open = false;
-                                cx.notify();
-                            }))
-                            .child(
-                                svg()
-                                    .path("icons/close.svg")
-                                    .size(px(13.0))
-                                    .text_color(color(TEXT_ON_BRAND)),
-                            )
+                            .justify_center()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(color(TEXT_ON_BRAND))
-                                    .child("Close"),
-                            ),
-                    ),
-            )
-            // Main Theater Split
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px(px(56.0))
-                    .pb(px(36.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(64.0))
-                    // Left: Large Album Art + Track Meta + Integrated Player Controls
-                    .child(
-                        div()
-                            .w(px(308.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(18.0))
-                            .child(
-                                div()
-                                    .rounded(px(22.0))
-                                    .shadow(vec![make_shadow(0x000000, 0.45, 18.0, 48.0)])
-                                    .child(self.render_cover(
-                                        track.cover_url.as_deref(),
-                                        300.0,
-                                        22.0,
-                                    )),
-                            )
-                            .child(
-                                div()
+                                    .w_full()
+                                    .max_w(px(m.stage_max_w))
+                                    .h_full()
+                                    .px(px(m.stage_px))
+                                    .pb(px(32.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
+                                    .gap(px(m.stage_gap))
+                                    // Left Deck: Responsive Crisp Cover + Title/Artist + Seek + Controls + Volume
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .w(px(m.cover_size))
+                                            .flex_shrink_0()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(3.0))
+                                            .gap(px(m.deck_gap))
                                             .child(
                                                 div()
-                                                    .text_size(px(19.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(color(TEXT_ON_BRAND))
-                                                    .overflow_hidden()
-                                                    .child(track.title.clone()),
+                                                    .rounded(px(m.cover_radius))
+                                                    .shadow(vec![make_shadow(
+                                                        0x000000, 0.48, 18.0, 52.0,
+                                                    )])
+                                                    .child(self.render_cover(
+                                                        track.cover_url.as_deref(),
+                                                        m.cover_size,
+                                                        m.cover_radius,
+                                                    )),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(13.5))
-                                                    .text_color(color_alpha(0xFFFFFF99))
-                                                    .overflow_hidden()
-                                                    .child(track.artist_line()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("lyrics-like-btn")
-                                            .size(px(36.0))
-                                            .rounded(px(10.0))
-                                            .bg(color_alpha(0xFFFFFF12))
-                                            .hover(|s| s.bg(color_alpha(0xFFFFFF24)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.toggle_like(track_like.clone(), cx);
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path("icons/heart.svg")
-                                                    .size(px(16.0))
-                                                    .text_color(if is_liked {
-                                                        color(BRAND_PRIMARY)
-                                                    } else {
-                                                        color_alpha(0xFFFFFFAA)
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                            // Integrated Seek Bar
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .on_children_prepainted({
-                                                let entity = cx.entity().clone();
-                                                move |bounds_list, _win, cx| {
-                                                    if let Some(b) = bounds_list.first().copied() {
-                                                        entity.update(cx, |this, _| {
-                                                            this.seek_bounds = Some(b);
-                                                        });
-                                                    }
-                                                }
-                                            })
-                                            .child(
-                                                div()
-                                                    .id("lyrics-seek-track")
-                                                    .h(px(16.0))
-                                                    .w_full()
                                                     .flex()
+                                                    .flex_row()
                                                     .items_center()
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(
-                                                            |this, ev: &MouseDownEvent, _win, cx| {
-                                                                this.seeking = true;
-                                                                this.seek_from_mouse_x(
-                                                                    ev.position.x,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ),
-                                                    )
+                                                    .justify_between()
+                                                    .gap(px(12.0))
                                                     .child(
                                                         div()
-                                                            .relative()
-                                                            .h(px(4.5))
-                                                            .w_full()
-                                                            .rounded_full()
-                                                            .bg(color_alpha(0xFFFFFF24))
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(3.0))
                                                             .child(
                                                                 div()
-                                                                    .h_full()
-                                                                    .w(gpui::relative(progress))
-                                                                    .rounded_full()
-                                                                    .bg(color(TEXT_ON_BRAND)),
-                                                            ),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .text_size(px(11.0))
-                                            .text_color(color_alpha(0xFFFFFF77))
-                                            .child(api::format_ms(self.position_ms))
-                                            .child(api::format_ms(dur_ms)),
-                                    ),
-                            )
-                            // Integrated Playback Controls
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(20.0))
-                                    .child(
-                                        div()
-                                            .id("lyr-prev")
-                                            .size(px(36.0))
-                                            .rounded(px(10.0))
-                                            .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.play_prev(cx);
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path("icons/prev.svg")
-                                                    .size(px(18.0))
-                                                    .text_color(color(TEXT_ON_BRAND)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("lyr-play")
-                                            .size(px(46.0))
-                                            .rounded(px(15.0))
-                                            .bg(color(BRAND_PRIMARY))
-                                            .hover(|s| s.bg(color(BRAND_HOVER)))
-                                            .shadow(vec![make_shadow(
-                                                BRAND_PRIMARY,
-                                                0.40,
-                                                6.0,
-                                                18.0,
-                                            )])
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                if this.is_playing {
-                                                    this.audio.pause();
-                                                    this.is_playing = false;
-                                                } else if this.audio.has_track() {
-                                                    this.audio.play();
-                                                    this.is_playing = true;
-                                                    this.last_tick = Instant::now();
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path(if self.is_playing {
-                                                        "icons/pause.svg"
-                                                    } else {
-                                                        "icons/play.svg"
-                                                    })
-                                                    .size(px(18.0))
-                                                    .text_color(color(TEXT_ON_BRAND)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("lyr-next")
-                                            .size(px(36.0))
-                                            .rounded(px(10.0))
-                                            .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.play_next(cx);
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path("icons/next.svg")
-                                                    .size(px(18.0))
-                                                    .text_color(color(TEXT_ON_BRAND)),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // Right: Progressive 60fps Two-Color Sweep Lyrics
-                    .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(if self.lyrics_loading {
-                        div()
-                            .text_size(px(16.0))
-                            .text_color(color(TEXT_MUTED))
-                            .child("Loading synced lyrics...")
-                            .into_any_element()
-                    } else if let Some(lyrics) = &self.current_lyrics {
-                        let effective_ms = (pos_ms + lyrics.offset_ms).max(0) as u64;
-                        if !lyrics.synced_lines.is_empty() {
-                            let active_idx = lyrics
-                                .synced_lines
-                                .iter()
-                                .rposition(|l| effective_ms >= l.start_ms)
-                                .unwrap_or(0);
-                            let start = active_idx.saturating_sub(2);
-                            let end = (active_idx + 6).min(lyrics.synced_lines.len());
-
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(22.0))
-                                .children((start..end).map(|line_idx| {
-                                    let line = &lyrics.synced_lines[line_idx];
-                                    let is_active = line_idx == active_idx;
-                                    let is_past = line_idx < active_idx;
-                                    let jump_ms = line.start_ms;
-
-                                    if line.is_instrumental {
-                                        let line_end = line.end_ms.unwrap_or(line.start_ms + 4000);
-                                        let span = line_end.saturating_sub(line.start_ms).max(1) as f32;
-                                        let p = if is_active {
-                                            ((effective_ms.saturating_sub(line.start_ms)) as f32 / span)
-                                                .clamp(0.0, 1.0)
-                                        } else if is_past {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        };
-                                        return div()
-                                            .id(ElementId::Name(format!("lyr-line-{line_idx}").into()))
-                                            .py(px(6.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.position_ms = jump_ms;
-                                                this.audio.seek(jump_ms);
-                                                this.last_tick = Instant::now();
-                                                cx.notify();
-                                            }))
-                                            .children((0..3).map(|dot| {
-                                                let dot_t = ((p * 3.2) - (dot as f32)).clamp(0.0, 1.0);
-                                                let sz = if is_active {
-                                                    9.0 + 4.0 * dot_t
-                                                } else {
-                                                    7.0
-                                                };
-                                                div()
-                                                    .size(px(sz))
-                                                    .rounded_full()
-                                                    .bg(lerp_rgb(0x4A4854, BRAND_PRIMARY, dot_t))
-                                            }))
-                                            .into_any_element();
-                                    }
-
-                                    // Active line: smooth progressive character-by-character color sweep!
-                                    if is_active && !line.words.is_empty() {
-                                        return div()
-                                            .id(ElementId::Name(format!("lyr-line-{line_idx}").into()))
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_baseline()
-                                            .gap_x(px(8.0))
-                                            .gap_y(px(4.0))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.position_ms = jump_ms;
-                                                this.audio.seek(jump_ms);
-                                                this.last_tick = Instant::now();
-                                                cx.notify();
-                                            }))
-                                            .children(line.words.iter().map(|word| {
-                                                if !word.syllables.is_empty() {
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .children(word.syllables.iter().map(|syl| {
-                                                            let span = syl
-                                                                .end_ms
-                                                                .saturating_sub(syl.start_ms)
-                                                                .max(1)
-                                                                as f32;
-                                                            let raw_p = if effective_ms <= syl.start_ms {
-                                                                0.0
-                                                            } else if effective_ms >= syl.end_ms {
-                                                                1.0
-                                                            } else {
-                                                                (effective_ms - syl.start_ms) as f32
-                                                                    / span
-                                                            };
-                                                            // Smooth cubic ease for fluid sweep
-                                                            let p = raw_p * raw_p * (3.0 - 2.0 * raw_p);
-                                                            let chars: Vec<char> =
-                                                                syl.text.chars().collect();
-                                                            let n = chars.len().max(1) as f32;
-
-                                                            div()
-                                                                .flex()
-                                                                .flex_row()
-                                                                .children(
-                                                                    chars.into_iter().enumerate().map(
-                                                                        |(ci, ch)| {
-                                                                            let ct = ((p * (n + 1.6))
-                                                                                - (ci as f32))
-                                                                                .clamp(0.0, 1.0);
-                                                                            div()
-                                                                                .text_size(px(33.0))
-                                                                                .font_weight(
-                                                                                    gpui::FontWeight::BOLD,
-                                                                                )
-                                                                                .text_color(lerp_rgb(
-                                                                                    0x6A6874,
-                                                                                    0xFFFFFF,
-                                                                                    ct,
-                                                                                ))
-                                                                                .child(ch.to_string())
-                                                                        },
-                                                                    ),
-                                                                )
-                                                        }))
-                                                        .into_any_element()
-                                                } else {
-                                                    let span = word
-                                                        .end_ms
-                                                        .saturating_sub(word.start_ms)
-                                                        .max(1)
-                                                        as f32;
-                                                    let raw_p = if effective_ms <= word.start_ms {
-                                                        0.0
-                                                    } else if effective_ms >= word.end_ms {
-                                                        1.0
-                                                    } else {
-                                                        (effective_ms - word.start_ms) as f32 / span
-                                                    };
-                                                    let p = raw_p * raw_p * (3.0 - 2.0 * raw_p);
-                                                    let chars: Vec<char> =
-                                                        word.text.chars().collect();
-                                                    let n = chars.len().max(1) as f32;
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .children(chars.into_iter().enumerate().map(
-                                                            |(ci, ch)| {
-                                                                let ct = ((p * (n + 1.6))
-                                                                    - (ci as f32))
-                                                                    .clamp(0.0, 1.0);
-                                                                div()
-                                                                    .text_size(px(33.0))
+                                                                    .w_full()
+                                                                    .whitespace_nowrap()
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .text_size(px(m.deck_title_sz))
                                                                     .font_weight(
                                                                         gpui::FontWeight::BOLD,
                                                                     )
-                                                                    .text_color(lerp_rgb(
-                                                                        0x6A6874,
-                                                                        0xFFFFFF,
-                                                                        ct,
+                                                                    .text_color(color(
+                                                                        TEXT_ON_BRAND,
                                                                     ))
-                                                                    .child(ch.to_string())
-                                                            },
-                                                        ))
-                                                        .into_any_element()
-                                                }
-                                            }))
-                                            .into_any_element();
-                                    }
-
-                                    // Active line without word timings OR past / upcoming line
-                                    div()
-                                        .id(ElementId::Name(format!("lyr-line-{line_idx}").into()))
-                                        .text_size(if is_active { px(33.0) } else { px(24.0) })
-                                        .font_weight(if is_active {
-                                            gpui::FontWeight::BOLD
-                                        } else {
-                                            gpui::FontWeight::SEMIBOLD
-                                        })
-                                        .text_color(if is_active {
-                                            color(0xFFFFFF)
-                                        } else if is_past {
-                                            color(0x74727E)
-                                        } else {
-                                            color(0x52505C)
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                            this.position_ms = jump_ms;
-                                            this.last_tick = Instant::now();
-                                            cx.notify();
-                                        }))
-                                        .child(line.text.clone())
-                                        .into_any_element()
-                                }))
-                                .into_any_element()
-                        } else if let Some(plain) = &lyrics.plain_text {
-                            div()
-                                .id("lyrics-plain-scroll")
-                                .h_full()
-                                .overflow_y_scroll()
-                                .text_size(px(18.0))
-                                .line_height(px(32.0))
-                                .text_color(color_alpha(0xFFFFFFCC))
-                                .child(plain.clone())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_size(px(16.0))
-                                .text_color(color_alpha(0xFFFFFF88))
-                                .child("No lyrics available for this track.")
-                                .into_any_element()
-                        }
-                    } else {
-                        div()
-                            .text_size(px(16.0))
-                            .text_color(color_alpha(0xFFFFFF88))
-                            .child(
-                                self.lyrics_error
-                                    .clone()
-                                    .unwrap_or_else(|| "Lyrics unavailable for this track.".into()),
+                                                                    .child(track.title.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .whitespace_nowrap()
+                                                                    .overflow_hidden()
+                                                                    .text_ellipsis()
+                                                                    .text_size(px(
+                                                                        m.deck_artist_sz,
+                                                                    ))
+                                                                    .text_color(color_alpha(
+                                                                        0xFFFFFF99,
+                                                                    ))
+                                                                    .child(track.artist_line()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("lyrics-like-btn")
+                                                            .size(px(m.ctrl_btn_sz))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(11.0))
+                                                            .bg(color_alpha(0xFFFFFF14))
+                                                            .hover(|s| {
+                                                                s.bg(color_alpha(0xFFFFFF26))
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _ev, _win, cx| {
+                                                                    this.toggle_like(
+                                                                        track_like.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                svg()
+                                                                    .path(if is_liked {
+                                                                        "icons/heart.svg"
+                                                                    } else {
+                                                                        "icons/heart-outline.svg"
+                                                                    })
+                                                                    .size(px(m.ctrl_icon_sz * 0.9))
+                                                                    .text_color(if is_liked {
+                                                                        color(BRAND_PRIMARY)
+                                                                    } else {
+                                                                        color_alpha(0xFFFFFFCC)
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            )
+                                    // Seek Bar
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .on_children_prepainted({
+                                                        let entity = cx.entity().clone();
+                                                        move |bounds_list, _win, cx| {
+                                                            if let Some(b) =
+                                                                bounds_list.first().copied()
+                                                            {
+                                                                entity.update(cx, |this, _| {
+                                                                    this.seek_bounds = Some(b);
+                                                                });
+                                                            }
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("lyrics-seek-track")
+                                                            .h(px(16.0))
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    |this,
+                                                                     ev: &MouseDownEvent,
+                                                                     _win,
+                                                                     cx| {
+                                                                        this.seeking = true;
+                                                                        this.seek_from_mouse_x(
+                                                                            ev.position.x,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .relative()
+                                                                    .h(px(4.5))
+                                                                    .w_full()
+                                                                    .rounded_full()
+                                                                    .bg(color_alpha(0xFFFFFF26))
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(gpui::relative(
+                                                                                progress,
+                                                                            ))
+                                                                            .rounded_full()
+                                                                            .bg(color(
+                                                                                TEXT_ON_BRAND,
+                                                                            )),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .justify_between()
+                                                    .text_size(px(11.0))
+                                                    .text_color(color_alpha(0xFFFFFF77))
+                                                    .child(api::format_ms(self.position_ms))
+                                                    .child(api::format_ms(dur_ms)),
+                                            ),
+                                    )
+                                    // Controls Row
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(14.0))
+                                            .child(
+                                                div()
+                                                    .id("lyr-shuf")
+                                                    .size(px(32.0))
+                                                    .rounded(px(9.0))
+                                                    .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.shuffle = !this.shuffle;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/shuffle.svg")
+                                                            .size(px(15.0))
+                                                            .text_color(if self.shuffle {
+                                                                color(BRAND_PRIMARY)
+                                                            } else {
+                                                                color_alpha(0xFFFFFF88)
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("lyr-prev")
+                                                    .size(px(m.ctrl_btn_sz))
+                                                    .rounded(px(11.0))
+                                                    .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.play_prev(cx);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/prev.svg")
+                                                            .size(px(m.ctrl_icon_sz))
+                                                            .text_color(color(TEXT_ON_BRAND)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("lyr-play")
+                                                    .size(px(m.play_btn_sz))
+                                                    .rounded(px(m.play_btn_sz * 0.33))
+                                                    .bg(color(TEXT_ON_BRAND))
+                                                    .hover(|s| s.opacity(0.92))
+                                                    .shadow(vec![make_shadow(
+                                                        0x000000, 0.30, 6.0, 18.0,
+                                                    )])
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.toggle_play_pause(cx);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(if self.is_playing {
+                                                                "icons/pause.svg"
+                                                            } else {
+                                                                "icons/play.svg"
+                                                            })
+                                                            .size(px(m.ctrl_icon_sz))
+                                                            .text_color(color(0x111114)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("lyr-next")
+                                                    .size(px(m.ctrl_btn_sz))
+                                                    .rounded(px(11.0))
+                                                    .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.play_next(cx);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/next.svg")
+                                                            .size(px(m.ctrl_icon_sz))
+                                                            .text_color(color(TEXT_ON_BRAND)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("lyr-rep")
+                                                    .size(px(32.0))
+                                                    .rounded(px(9.0))
+                                                    .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.repeat = !this.repeat;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/repeat.svg")
+                                                            .size(px(15.0))
+                                                            .text_color(if self.repeat {
+                                                                color(BRAND_PRIMARY)
+                                                            } else {
+                                                                color_alpha(0xFFFFFF88)
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    // Volume Row
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(12.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .id("lyr-mute")
+                                                    .size(px(28.0))
+                                                    .rounded(px(7.0))
+                                                    .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                        this.toggle_mute(cx);
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path(if vol_ratio <= 0.005 {
+                                                                "icons/volume-mute.svg"
+                                                            } else {
+                                                                "icons/volume.svg"
+                                                            })
+                                                            .size(px(15.0))
+                                                            .text_color(color_alpha(0xFFFFFFAA)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .on_children_prepainted({
+                                                        let entity = cx.entity().clone();
+                                                        move |bounds_list, _win, cx| {
+                                                            if let Some(b) =
+                                                                bounds_list.first().copied()
+                                                            {
+                                                                entity.update(cx, |this, _| {
+                                                                    this.volume_bounds = Some(b);
+                                                                });
+                                                            }
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("lyr-vol-track")
+                                                            .h(px(16.0))
+                                                            .w_full()
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    |this,
+                                                                     ev: &MouseDownEvent,
+                                                                     _win,
+                                                                     cx| {
+                                                                        this.dragging_volume = true;
+                                                                        this.volume_from_mouse_x(
+                                                                            ev.position.x,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .relative()
+                                                                    .h(px(4.0))
+                                                                    .w_full()
+                                                                    .rounded_full()
+                                                                    .bg(color_alpha(0xFFFFFF26))
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(gpui::relative(
+                                                                                vol_ratio,
+                                                                            ))
+                                                                            .rounded_full()
+                                                                            .bg(color(
+                                                                                TEXT_ON_BRAND,
+                                                                            )),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            ),
+                                    ),
                             )
-                            .into_any_element()
-                    }),
-            ))
+                            // Right: Spring-Scrolling Smooth 60fps Progressive Lyrics!
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(if self.lyrics_loading {
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(17.0))
+                                            .text_color(color_alpha(0xFFFFFF88))
+                                            .child("Loading synced lyrics...")
+                                            .into_any_element()
+                                    } else if let Some(lyrics) = &self.current_lyrics {
+                                        let effective_ms_f =
+                                            (display_pos_f64 + lyrics.offset_ms as f64).max(0.0);
+                                        let effective_ms = effective_ms_f as u64;
+                                        if !lyrics.synced_lines.is_empty() {
+                                            let active_idx = lyrics
+                                                .synced_lines
+                                                .iter()
+                                                .rposition(|l| effective_ms >= l.start_ms)
+                                                .unwrap_or(0);
+
+                                            let line_heights =
+                                                Self::estimate_line_heights(lyrics, m);
+                                            let scroll_y = self.lyrics_scroll_y;
+                                            let scroll_vel = self.lyrics_scroll_vel;
+                                            let wave_pos = self.lyrics_wave_pos;
+                                            let anim_t = self.anim_time_s;
+
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .top(px(scroll_y))
+                                                .flex()
+                                                .flex_col()
+                                                .children(lyrics.synced_lines.iter().enumerate().map(
+                                                    |(line_idx, line)| {
+                                                        let slot_h = line_heights[line_idx];
+                                                        let dist = (line_idx as isize
+                                                            - active_idx as isize)
+                                                            .abs();
+                                                        if dist > 8 {
+                                                            return div()
+                                                                .h(px(slot_h))
+                                                                .flex_shrink_0()
+                                                                .into_any_element();
+                                                        }
+
+                                                        let is_active = line_idx == active_idx;
+                                                        let jump_ms = line.start_ms;
+                                                        let focus = self
+                                                            .lyrics_line_focus
+                                                            .get(&line_idx)
+                                                            .copied()
+                                                            .unwrap_or(if is_active {
+                                                                1.0
+                                                            } else {
+                                                                0.0
+                                                            });
+
+                                                        // Smooth distance falloff + focus bloom (matches active unsung base for zero flicker!)
+                                                        let base_alpha = match dist {
+                                                            0 => 0.36,
+                                                            1 => 0.36,
+                                                            2 => 0.24,
+                                                            3 => 0.14,
+                                                            _ => 0.07,
+                                                        };
+                                                        let line_alpha =
+                                                            (base_alpha + (1.0 - base_alpha) * focus)
+                                                                .clamp(0.06, 1.0);
+                                                        // Paint-only staggered Apple Music cascade wave (relative top never shifts siblings!)
+                                                        // Negative scroll_vel (rising stack) makes lower lines (rel_idx > 0) lag downward gently
+                                                        let rel_idx = ((line_idx as f32)
+                                                            - (active_idx as f32))
+                                                            .clamp(-3.0, 5.0);
+                                                        let cascade_y = (-scroll_vel * 0.015 * rel_idx)
+                                                            .clamp(-16.0, 22.0);
+                                                        // Constant viewport-scaled font size & identical word-wrap layout across all lines = ZERO re-wrap jump!
+                                                        let font_sz = m.font_sz;
+                                                        let line_lh = m.line_lh;
+                                                        let word_gap = m.word_gap;
+                                                        let dot_sz = m.dot_sz;
+
+                                                        // Silky 120fps Floating Sine-Wave Instrumental Dots!
+                                                        if line.is_instrumental {
+                                                            return div()
+                                                                .id(ElementId::Name(
+                                                                    format!("lyr-ln-{line_idx}")
+                                                                        .into(),
+                                                                ))
+                                                                .relative()
+                                                                .top(px(cascade_y))
+                                                                .h(px(slot_h))
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(dot_sz * 1.1))
+                                                                .opacity(line_alpha)
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _ev, _win, cx| {
+                                                                        this.position_ms = jump_ms;
+                                                                        this.display_pos_ms =
+                                                                            jump_ms as f64;
+                                                                        this.lyrics_wave_line = None;
+                                                                        this.audio.seek(jump_ms);
+                                                                        this.last_tick =
+                                                                            Instant::now();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .children((0..3).map(|dot| {
+                                                                    let phase = anim_t * 3.8
+                                                                        - (dot as f32) * 0.95;
+                                                                    let wave = (phase.sin() * 0.5
+                                                                        + 0.5)
+                                                                        .clamp(0.0, 1.0);
+                                                                    let y_off = if focus > 0.05 {
+                                                                        -6.0 * wave * focus
+                                                                    } else {
+                                                                        0.0
+                                                                    };
+                                                                    let alpha = ((0.32
+                                                                        + 0.68 * wave * focus
+                                                                        + 0.18 * (1.0 - focus))
+                                                                        .clamp(0.15, 1.0)
+                                                                        * 255.0)
+                                                                        .round()
+                                                                        as u32;
+                                                                    div()
+                                                                        .relative()
+                                                                        .top(px(y_off))
+                                                                        .size(px(dot_sz))
+                                                                        .rounded_full()
+                                                                        .bg(color_alpha(
+                                                                            0xFFFFFF00 | alpha,
+                                                                        ))
+                                                                }))
+                                                                .into_any_element();
+                                                        }
+
+                                                        // Shared word tokens so active and inactive lines wrap at the EXACT same pixel!
+                                                        let words_vec: Vec<String> = if !line.words.is_empty() {
+                                                            line.words
+                                                                .iter()
+                                                                .map(|w| w.text.clone())
+                                                                .collect()
+                                                        } else {
+                                                            line.text
+                                                                .split_whitespace()
+                                                                .map(|s| s.to_string())
+                                                                .collect()
+                                                        };
+
+                                                        // Liquid 120fps Smoothed Feathered Wave across the Active Line!
+                                                        if is_active && !words_vec.is_empty() {
+                                                            let mut char_cursor = 0usize;
+                                                            let word_els: Vec<_> = words_vec
+                                                                .iter()
+                                                                .enumerate()
+                                                                .map(|(wi, word_text)| {
+                                                                    if wi > 0 {
+                                                                        char_cursor += 1;
+                                                                    }
+                                                                    let chars: Vec<char> =
+                                                                        word_text.chars().collect();
+                                                                    let start_ci = char_cursor;
+                                                                    char_cursor += chars.len();
+
+                                                                    div().flex().flex_row().children(
+                                                                        chars
+                                                                            .into_iter()
+                                                                            .enumerate()
+                                                                            .map(|(i, ch)| {
+                                                                                let gci = (start_ci
+                                                                                    + i)
+                                                                                    as f32;
+                                                                                let dist_c =
+                                                                                    wave_pos - gci;
+                                                                                // Wide 6.8-char Hermite feather (pure silky gradient, zero jitter!)
+                                                                                let raw = ((dist_c
+                                                                                    + 3.4)
+                                                                                    / 6.8)
+                                                                                    .clamp(0.0, 1.0);
+                                                                                let smooth = raw
+                                                                                    * raw
+                                                                                    * (3.0
+                                                                                        - 2.0
+                                                                                            * raw);
+                                                                                let alpha = ((0.36
+                                                                                    + 0.64
+                                                                                        * smooth)
+                                                                                    * 255.0)
+                                                                                    .round()
+                                                                                    as u32;
+                                                                                div()
+                                                                                    .text_size(px(
+                                                                                        font_sz,
+                                                                                    ))
+                                                                                    .line_height(
+                                                                                        px(line_lh),
+                                                                                    )
+                                                                                    .font_weight(
+                                                                                        gpui::FontWeight::BOLD,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        color_alpha(
+                                                                                            0xFFFFFF00
+                                                                                                | alpha,
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        ch.to_string(
+                                                                                        ),
+                                                                                    )
+                                                                            }),
+                                                                    )
+                                                                })
+                                                                .collect();
+
+                                                            return div()
+                                                                .id(ElementId::Name(
+                                                                    format!("lyr-ln-{line_idx}")
+                                                                        .into(),
+                                                                ))
+                                                                .relative()
+                                                                .top(px(cascade_y))
+                                                                .min_h(px(slot_h))
+                                                                .py(px(10.0))
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap_x(px(word_gap))
+                                                                .gap_y(px(2.0))
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _ev, _win, cx| {
+                                                                        this.position_ms = jump_ms;
+                                                                        this.display_pos_ms =
+                                                                            jump_ms as f64;
+                                                                        this.lyrics_wave_line = None;
+                                                                        this.audio.seek(jump_ms);
+                                                                        this.last_tick =
+                                                                            Instant::now();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .children(word_els)
+                                                                .into_any_element();
+                                                        }
+
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("lyr-ln-{line_idx}").into(),
+                                                            ))
+                                                            .relative()
+                                                            .top(px(cascade_y))
+                                                            .min_h(px(slot_h))
+                                                            .py(px(10.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap_x(px(word_gap))
+                                                            .gap_y(px(2.0))
+                                                            .opacity(line_alpha)
+                                                            .hover(|s| s.opacity(0.84))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _ev, _win, cx| {
+                                                                    this.position_ms = jump_ms;
+                                                                    this.display_pos_ms =
+                                                                        jump_ms as f64;
+                                                                    this.lyrics_wave_line = None;
+                                                                    this.audio.seek(jump_ms);
+                                                                    this.last_tick = Instant::now();
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .children(words_vec.into_iter().map(
+                                                                |w| {
+                                                                    div()
+                                                                        .text_size(px(font_sz))
+                                                                        .line_height(px(line_lh))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(color(0xFFFFFF))
+                                                                        .child(w)
+                                                                },
+                                                            ))
+                                                            .into_any_element()
+                                                    },
+                                                ))
+                                                .into_any_element()
+                                        } else if let Some(plain) = &lyrics.plain_text {
+                                            div()
+                                                .id("lyrics-plain-scroll")
+                                                .size_full()
+                                                .overflow_y_scroll()
+                                                .py(px(24.0))
+                                                .text_size(px(19.0))
+                                                .line_height(px(32.0))
+                                                .text_color(color_alpha(0xFFFFFFCC))
+                                                .child(plain.clone())
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .size_full()
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(17.0))
+                                                .text_color(color_alpha(0xFFFFFF88))
+                                                .child("No lyrics available for this track.")
+                                                .into_any_element()
+                                        }
+                                    } else {
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(17.0))
+                                            .text_color(color_alpha(0xFFFFFF88))
+                                            .child(self.lyrics_error.clone().unwrap_or_else(|| {
+                                                "Lyrics unavailable for this track.".into()
+                                            }))
+                                            .into_any_element()
+                                    }),
+                                    ),
+                            ),
+                    ),
+            )
+            // Smooth entrance fade/lift when opening Lyrics
+            .with_animation(
+                ElementId::Name(format!("lyrics-enter-{anim_rev}").into()),
+                Animation::new(Duration::from_millis(240)),
+                |el, delta| {
+                    let ease = 1.0 - (1.0 - delta).powi(3);
+                    el.opacity(ease)
+                },
+            )
             .into_any_element()
     }
+
+    // ─── Bottom Pure-White Studio Player Dock ───────────────────────────────────
 
     fn render_player_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let track = self.current_track.clone();
@@ -4771,22 +5685,22 @@ impl HomeView {
             .unwrap_or(false);
 
         div()
-            .h(px(84.0))
+            .h(px(82.0))
             .w_full()
             .flex_shrink_0()
             .bg(color(BG_WHITE))
             .border_t_1()
             .border_color(color(BORDER_SUBTLE))
-            .shadow(vec![make_shadow(0x181512, 0.05, -4.0, 16.0)])
             .px(px(20.0))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            // Left: Track Cover (click -> Lyrics) + Title/Artist + Like
+            // Left: Square Cover (Click -> Lyrics) + Truncated Meta + Heart
             .child(
                 div()
                     .w(px(300.0))
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -4794,19 +5708,18 @@ impl HomeView {
                     .child(
                         div()
                             .id("player-cover-btn")
-                            .rounded(px(11.0))
+                            .rounded(px(10.0))
                             .cursor_pointer()
-                            .shadow(vec![make_shadow(0x181512, 0.10, 2.0, 8.0)])
+                            .shadow(vec![make_shadow(0x111114, 0.10, 2.0, 8.0)])
                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                 if this.current_track.is_some() {
-                                    this.lyrics_open = !this.lyrics_open;
-                                    cx.notify();
+                                    this.set_lyrics_open(true, cx);
                                 }
                             }))
                             .child(self.render_cover(
                                 track.as_ref().and_then(|t| t.cover_url.as_deref()),
                                 48.0,
-                                11.0,
+                                10.0,
                             )),
                     )
                     .child(
@@ -4818,10 +5731,13 @@ impl HomeView {
                             .gap(px(2.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .text_size(px(13.5))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(color(TEXT_PRIMARY))
-                                    .overflow_hidden()
                                     .child(
                                         track
                                             .as_ref()
@@ -4831,14 +5747,17 @@ impl HomeView {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .text_size(px(12.0))
                                     .text_color(color(TEXT_MUTED))
-                                    .overflow_hidden()
                                     .child(
                                         track
                                             .as_ref()
                                             .map(|t| t.artist_line())
-                                            .unwrap_or_else(|| "Pick a track to start".into()),
+                                            .unwrap_or_else(|| "Pick a track to listen".into()),
                                     ),
                             ),
                     )
@@ -4847,6 +5766,7 @@ impl HomeView {
                             div()
                                 .id("player-like")
                                 .size(px(32.0))
+                                .flex_shrink_0()
                                 .rounded(px(9.0))
                                 .hover(|s| s.bg(color(BG_SUBTLE)))
                                 .flex()
@@ -4856,13 +5776,20 @@ impl HomeView {
                                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                                     this.toggle_like(t_like.clone(), cx);
                                 }))
-                                .child(svg().path("icons/heart.svg").size(px(15.0)).text_color(
-                                    if is_liked {
-                                        color(BRAND_PRIMARY)
-                                    } else {
-                                        color(TEXT_MUTED)
-                                    },
-                                )),
+                                .child(
+                                    svg()
+                                        .path(if is_liked {
+                                            "icons/heart.svg"
+                                        } else {
+                                            "icons/heart-outline.svg"
+                                        })
+                                        .size(px(15.5))
+                                        .text_color(if is_liked {
+                                            color(BRAND_PRIMARY)
+                                        } else {
+                                            color(TEXT_MUTED)
+                                        }),
+                                ),
                         )
                     }),
             )
@@ -4870,11 +5797,11 @@ impl HomeView {
             .child(
                 div()
                     .flex_1()
-                    .max_w(px(520.0))
+                    .max_w(px(500.0))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .flex()
@@ -4895,7 +5822,7 @@ impl HomeView {
                                         this.shuffle = !this.shuffle;
                                         cx.notify();
                                     }))
-                                    .child(svg().path("icons/shuffle.svg").size(px(14.0)).text_color(
+                                    .child(svg().path("icons/shuffle.svg").size(px(14.5)).text_color(
                                         if self.shuffle {
                                             color(BRAND_PRIMARY)
                                         } else {
@@ -4923,7 +5850,6 @@ impl HomeView {
                                             .text_color(color(TEXT_PRIMARY)),
                                     ),
                             )
-                            // Domed 3D Squircle Play/Pause
                             .child(
                                 div()
                                     .id("player-play-pause")
@@ -4938,7 +5864,7 @@ impl HomeView {
                                     .border_color(color(0xD8683C))
                                     .shadow(vec![
                                         make_inset_shadow(0xFFFFFF, 0.35, 1.5, 2.5),
-                                        make_shadow(BRAND_PRIMARY, 0.30, 3.0, 10.0),
+                                        make_shadow(BRAND_PRIMARY, 0.28, 3.0, 10.0),
                                     ])
                                     .hover(|s| {
                                         s.bg(linear_gradient(
@@ -4952,27 +5878,11 @@ impl HomeView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        if this.audio_loading {
-                                            return;
-                                        }
-                                        if let Some(cur) = this.current_track.clone() {
-                                            if !this.audio.has_track() {
-                                                this.play_track(cur, None, cx);
-                                            } else if this.is_playing {
-                                                this.audio.pause();
-                                                this.is_playing = false;
-                                                cx.notify();
-                                            } else {
-                                                this.audio.play();
-                                                this.is_playing = true;
-                                                this.last_tick = Instant::now();
-                                                cx.notify();
-                                            }
-                                        }
+                                        this.toggle_play_pause(cx);
                                     }))
                                     .child(if self.audio_loading {
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.0))
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(color(TEXT_ON_BRAND))
                                             .child("•••")
@@ -5023,7 +5933,7 @@ impl HomeView {
                                         this.repeat = !this.repeat;
                                         cx.notify();
                                     }))
-                                    .child(svg().path("icons/repeat.svg").size(px(14.0)).text_color(
+                                    .child(svg().path("icons/repeat.svg").size(px(14.5)).text_color(
                                         if self.repeat {
                                             color(BRAND_PRIMARY)
                                         } else {
@@ -5078,7 +5988,7 @@ impl HomeView {
                                             .child(
                                                 div()
                                                     .relative()
-                                                    .h(px(5.0))
+                                                    .h(px(4.5))
                                                     .w_full()
                                                     .rounded_full()
                                                     .bg(color(BG_SUBTLE))
@@ -5094,15 +6004,15 @@ impl HomeView {
                                                             .absolute()
                                                             .top(px(-3.5))
                                                             .left(gpui::relative(progress))
-                                                            .ml(px(-6.0))
-                                                            .size(px(12.0))
+                                                            .ml(px(-5.5))
+                                                            .size(px(11.5))
                                                             .rounded_full()
                                                             .bg(color(BG_WHITE))
                                                             .border_2()
                                                             .border_color(color(BRAND_PRIMARY))
                                                             .shadow(vec![make_shadow(
                                                                 BRAND_PRIMARY,
-                                                                0.30,
+                                                                0.28,
                                                                 1.0,
                                                                 4.0,
                                                             )]),
@@ -5117,10 +6027,10 @@ impl HomeView {
                                     .justify_end()
                                     .text_size(px(11.0))
                                     .text_color(color(TEXT_MUTED))
-                                    .child(if track.is_some() {
+                                    .child(if track.as_ref().map(|t| t.duration_ms > 0).unwrap_or(false) {
                                         api::format_ms(dur_ms)
                                     } else {
-                                        "00:00".to_string()
+                                        "—".to_string()
                                     }),
                             ),
                     ),
@@ -5129,28 +6039,21 @@ impl HomeView {
             .child(
                 div()
                     .w(px(300.0))
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_end()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .id("player-lyrics-toggle")
                             .h(px(32.0))
                             .px(px(11.0))
                             .rounded(px(10.0))
-                            .bg(if self.lyrics_open {
-                                color(BRAND_TINT)
-                            } else {
-                                color(BG_ALABASTER)
-                            })
+                            .bg(color(BG_ALABASTER))
                             .border_1()
-                            .border_color(if self.lyrics_open {
-                                color(BRAND_PEACH)
-                            } else {
-                                color(BORDER_SUBTLE)
-                            })
+                            .border_color(color(BORDER_SUBTLE))
                             .hover(|s| s.bg(color(BG_SUBTLE)))
                             .flex()
                             .flex_row()
@@ -5158,25 +6061,21 @@ impl HomeView {
                             .gap(px(6.0))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _ev, _win, cx| {
-                                this.lyrics_open = !this.lyrics_open;
-                                cx.notify();
+                                if this.current_track.is_some() {
+                                    this.set_lyrics_open(true, cx);
+                                }
                             }))
-                            .child(svg().path("icons/lyrics.svg").size(px(13.0)).text_color(
-                                if self.lyrics_open {
-                                    color(BRAND_PRIMARY)
-                                } else {
-                                    color(TEXT_SECONDARY)
-                                },
-                            ))
+                            .child(
+                                svg()
+                                    .path("icons/lyrics.svg")
+                                    .size(px(14.0))
+                                    .text_color(color(TEXT_SECONDARY)),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if self.lyrics_open {
-                                        color(BRAND_PRIMARY)
-                                    } else {
-                                        color(TEXT_SECONDARY)
-                                    })
+                                    .text_color(color(TEXT_SECONDARY))
                                     .child("Lyrics"),
                             ),
                     )
@@ -5200,13 +6099,13 @@ impl HomeView {
                                     } else {
                                         "icons/volume.svg"
                                     })
-                                    .size(px(15.0))
+                                    .size(px(15.5))
                                     .text_color(color(TEXT_SECONDARY)),
                             ),
                     )
                     .child(
                         div()
-                            .w(px(96.0))
+                            .w(px(92.0))
                             .on_children_prepainted({
                                 let entity = cx.entity().clone();
                                 move |bounds_list, _win, cx| {
@@ -5266,7 +6165,16 @@ impl HomeView {
 }
 
 impl Render for HomeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        if vw > 100.0 && vh > 100.0 {
+            self.viewport_w = vw;
+            self.viewport_h = vh;
+        }
+        let page_rev = self.page_anim_rev;
+
         div()
             .relative()
             .size_full()
@@ -5291,21 +6199,16 @@ impl Render for HomeView {
                     }
                 }),
             )
-            // Full-bleed Theater Lyrics OR Standard Pure-White Studio Shell
+            // Either Dynamic Ambient Lyrics Theater OR Pure-White Studio App Shell
             .child(if self.lyrics_open {
-                div()
-                    .size_full()
-                    .child(self.render_lyrics_overlay(cx))
-                    .into_any_element()
+                self.render_lyrics_theater(cx).into_any_element()
             } else {
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .bg(color(BG_WHITE))
-                    // Unified 56px Top Bar (100% clickable, pixel-aligned)
-                    .child(self.render_top_bar(cx))
-                    // Scrollable Pure-White Main Body (properly top-aligned, zero clipping!)
+                    .child(self.render_top_bar(false, cx))
                     .child(
                         div()
                             .flex_1()
@@ -5326,27 +6229,47 @@ impl Render for HomeView {
                                             .flex()
                                             .flex_col()
                                             .flex_shrink_0()
-                                            .child(match self.active_tab {
-                                                NavTab::Home => {
-                                                    self.render_home_tab(cx).into_any_element()
+                                            .child(match self.page {
+                                                Page::Home => {
+                                                    self.render_home_page(cx).into_any_element()
                                                 }
-                                                NavTab::Search => {
-                                                    self.render_search_tab(cx).into_any_element()
+                                                Page::Search => {
+                                                    self.render_search_page(cx).into_any_element()
                                                 }
-                                                NavTab::Library => {
-                                                    self.render_library_tab(cx).into_any_element()
+                                                Page::Library => {
+                                                    self.render_library_page(cx).into_any_element()
                                                 }
-                                                NavTab::Wrapped => {
-                                                    self.render_wrapped_tab(cx).into_any_element()
+                                                Page::LikedSongs => self
+                                                    .render_liked_songs_page(cx)
+                                                    .into_any_element(),
+                                                Page::Playlist(_) => {
+                                                    self.render_playlist_page(cx).into_any_element()
                                                 }
-                                                NavTab::Settings => {
-                                                    self.render_settings_tab(cx).into_any_element()
+                                                Page::Import => {
+                                                    self.render_import_page(cx).into_any_element()
                                                 }
-                                            }),
+                                                Page::Wrapped => {
+                                                    self.render_wrapped_page(cx).into_any_element()
+                                                }
+                                                Page::Settings => {
+                                                    self.render_settings_page(cx).into_any_element()
+                                                }
+                                            })
+                                            // Smooth GPU page transition animation on every navigation!
+                                            .with_animation(
+                                                ElementId::Name(
+                                                    format!("page-enter-{page_rev}").into(),
+                                                ),
+                                                Animation::new(Duration::from_millis(210)),
+                                                |el, delta| {
+                                                    let ease = 1.0 - (1.0 - delta).powi(3);
+                                                    el.opacity(ease)
+                                                        .pt(px((1.0 - ease) * 10.0))
+                                                },
+                                            ),
                                     ),
                             ),
                     )
-                    // Bottom Studio Player Bar
                     .child(self.render_player_bar(cx))
                     .into_any_element()
             })
@@ -5355,7 +6278,7 @@ impl Render for HomeView {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(96.0))
+                        .bottom(px(94.0))
                         .right(px(24.0))
                         .px(px(16.0))
                         .py(px(10.0))
@@ -5365,7 +6288,7 @@ impl Render for HomeView {
                         } else {
                             color(TEXT_PRIMARY)
                         })
-                        .shadow(vec![make_shadow(0x181512, 0.22, 6.0, 18.0)])
+                        .shadow(vec![make_shadow(0x111114, 0.22, 6.0, 18.0)])
                         .flex()
                         .flex_row()
                         .items_center()
