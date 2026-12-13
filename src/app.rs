@@ -1,11 +1,13 @@
+use std::time::Duration;
+
 use gpui::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
-    prelude::FluentBuilder,
+    Animation, AnimationExt, AppContext, Context, ElementId, Entity, IntoElement, ParentElement,
+    Render, Styled, Window, div, prelude::FluentBuilder, px, svg,
 };
 
 use crate::api::{self, UserProfile};
 use crate::components::titlebar::WindowChrome;
-use crate::theme::{BG_WHITE, TEXT_PRIMARY, color};
+use crate::theme::{BG_WHITE, BRAND_PRIMARY, FONT_DISPLAY, FONT_UI, TEXT_MUTED, TEXT_PRIMARY, color};
 use crate::views::auth::{AuthView, AuthViewEvent};
 use crate::views::home::{HomeView, HomeViewEvent};
 
@@ -14,6 +16,12 @@ pub struct LoomApp {
     auth_view: Entity<AuthView>,
     home_view: Option<Entity<HomeView>>,
     session_token: Option<String>,
+    /// True while verifying a stored session token at launch (prevents flashing AuthView).
+    restoring_session: bool,
+    /// True while HomeView is loading its initial playlists/history/recommendations
+    /// (prevents flashing an empty Home screen).
+    home_hydrating: bool,
+    reveal_rev: u64,
 }
 
 impl LoomApp {
@@ -28,19 +36,30 @@ impl LoomApp {
         })
         .detach();
 
-        // Restore existing local session if still valid
-        if let Some(stored) = api::load_session() {
+        let stored_session = api::load_session();
+        let restoring_session = stored_session.is_some();
+
+        // Restore existing local session if still valid — keep splash visible until verified!
+        if let Some(stored) = stored_session {
             let token = stored.token.clone();
             let task = cx
                 .background_executor()
                 .spawn(async move { api::fetch_me(&token).map(|user| (token, user)) });
 
             cx.spawn(async move |this, cx| {
-                if let Ok((token, user)) = task.await {
-                    let _ = this.update(cx, |app, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok((token, user)) => {
+                        app.restoring_session = false;
                         app.enter_authenticated(token, user, cx);
-                    });
-                }
+                    }
+                    Err(_) => {
+                        app.restoring_session = false;
+                        app.home_hydrating = false;
+                        app.reveal_rev = app.reveal_rev.wrapping_add(1);
+                        cx.notify();
+                    }
+                });
             })
             .detach();
         }
@@ -50,21 +69,46 @@ impl LoomApp {
             auth_view,
             home_view: None,
             session_token: None,
+            restoring_session,
+            home_hydrating: false,
+            reveal_rev: 0,
         }
     }
 
     fn enter_authenticated(&mut self, token: String, user: UserProfile, cx: &mut Context<Self>) {
         self.session_token = Some(token.clone());
+        self.home_hydrating = true;
         if let Some(existing) = &self.home_view {
             existing.update(cx, |home, cx| home.set_session(token, user, cx));
         } else {
             let home = cx.new(|cx| HomeView::new(token, user, cx));
             cx.subscribe(&home, |this, _view, event, cx| match event {
                 HomeViewEvent::SignOut => this.sign_out(cx),
+                HomeViewEvent::InitialDataLoaded => {
+                    if this.home_hydrating {
+                        this.home_hydrating = false;
+                        this.reveal_rev = this.reveal_rev.wrapping_add(1);
+                        cx.notify();
+                    }
+                }
             })
             .detach();
             self.home_view = Some(home);
         }
+
+        // Safety timeout: never stay stuck on splash if the network is slow or offline
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.home_hydrating {
+                    app.home_hydrating = false;
+                    app.reveal_rev = app.reveal_rev.wrapping_add(1);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
         cx.notify();
     }
 
@@ -79,7 +123,88 @@ impl LoomApp {
             api::clear_session();
         }
         self.home_view = None;
+        self.restoring_session = false;
+        self.home_hydrating = false;
+        self.reveal_rev = self.reveal_rev.wrapping_add(1);
         cx.notify();
+    }
+
+    fn render_splash(&self) -> impl IntoElement {
+        let status = if self.restoring_session {
+            "Restoring your session..."
+        } else {
+            "Loading your library..."
+        };
+
+        div()
+            .size_full()
+            .bg(color(BG_WHITE))
+            .font_family(FONT_UI)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        svg()
+                            .path("icons/loom.svg")
+                            .size(px(62.0))
+                            .text_color(color(BRAND_PRIMARY))
+                            .with_animation(
+                                "splash-logo-pulse",
+                                Animation::new(Duration::from_millis(1400)).repeat(),
+                                |el, delta| {
+                                    let wave = (delta * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                                    el.opacity(0.62 + wave * 0.38)
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(26.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child("Loom"),
+                    ),
+            )
+            // Sleek animated 3-dot peach loading indicator
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .children((0..3).map(|i| {
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(color(BRAND_PRIMARY))
+                            .with_animation(
+                                ElementId::Name(format!("splash-dot-{i}").into()),
+                                Animation::new(Duration::from_millis(950)).repeat(),
+                                move |el, delta| {
+                                    let phase = (delta + (i as f32) * 0.22) % 1.0;
+                                    let wave = (phase * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                                    el.opacity(0.25 + wave * 0.75)
+                                        .mt(px((1.0 - wave) * 4.0))
+                                },
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(TEXT_MUTED))
+                    .child(status),
+            )
     }
 }
 
@@ -88,7 +213,10 @@ impl Render for LoomApp {
         if cx.reduce_motion() {
             cx.set_reduce_motion(false);
         }
-        let show_auth = self.home_view.is_none();
+        let show_splash = self.restoring_session || self.home_hydrating;
+        let show_chrome = show_splash || self.home_view.is_none();
+        let rev = self.reveal_rev;
+
         div()
             .relative()
             .size_full()
@@ -98,12 +226,25 @@ impl Render for LoomApp {
                 div()
                     .size_full()
                     .flex()
-                    .child(if let Some(home) = &self.home_view {
-                        home.clone().into_any_element()
+                    .child(if show_splash {
+                        self.render_splash().into_any_element()
+                    } else if let Some(home) = &self.home_view {
+                        div()
+                            .size_full()
+                            .child(home.clone())
+                            .with_animation(
+                                ElementId::Name(format!("app-reveal-{rev}").into()),
+                                Animation::new(Duration::from_millis(260)),
+                                |el, delta| {
+                                    let ease = 1.0 - (1.0 - delta).powi(3);
+                                    el.opacity(ease)
+                                },
+                            )
+                            .into_any_element()
                     } else {
                         self.auth_view.clone().into_any_element()
                     }),
             )
-            .when(show_auth, |d| d.child(self.window_chrome.clone()))
+            .when(show_chrome, |d| d.child(self.window_chrome.clone()))
     }
 }

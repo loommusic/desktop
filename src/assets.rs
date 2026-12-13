@@ -5,6 +5,7 @@ const LOOM_SVG: &[u8] = include_bytes!("../../assets/loomsvg.svg");
 const LOOM_WHITE_SVG: &[u8] = include_bytes!("../../assets/loomsvgwhite.svg");
 const GRADIENT_JPEG: &[u8] = include_bytes!("../../assets/gradient.jpeg");
 const PLAYLIST_EMPTY_JPG: &[u8] = include_bytes!("../assets/images/playlist-empty.jpg");
+const BOOK_PAPER_JPG: &[u8] = include_bytes!("../assets/images/book-paper.jpg");
 
 // Custom Bundled Fonts (SIL Open Font License)
 const FONT_PJS_REGULAR: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Regular.ttf");
@@ -77,6 +78,7 @@ const PH_CLOSE: &[u8] = include_bytes!("../assets/icons/close.svg");
 const PH_CHEVRON_LEFT: &[u8] = include_bytes!("../assets/icons/chevron-left.svg");
 const PH_CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.svg");
 const PH_CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+const PH_CHEVRON_UP: &[u8] = include_bytes!("../assets/icons/chevron-up.svg");
 const PH_SLIDERS: &[u8] = include_bytes!("../assets/icons/sliders.svg");
 const PH_DEVICES: &[u8] = include_bytes!("../assets/icons/devices.svg");
 const PH_SIGN_OUT: &[u8] = include_bytes!("../assets/icons/sign-out.svg");
@@ -107,6 +109,7 @@ impl AssetSource for LoomAssets {
             "icons/loom-bottom-white.svg" => Some(LOOM_BOTTOM_WHITE_SVG),
             "images/gradient.jpeg" => Some(GRADIENT_JPEG),
             "images/playlist-empty.jpg" => Some(PLAYLIST_EMPTY_JPG),
+            "images/book-paper.jpg" => Some(BOOK_PAPER_JPG),
             "icons/discord.svg" => Some(DISCORD_SVG),
             "icons/google-blue.svg" => Some(GOOGLE_BLUE_SVG),
             "icons/google-green.svg" => Some(GOOGLE_GREEN_SVG),
@@ -144,6 +147,7 @@ impl AssetSource for LoomAssets {
             "icons/chevron-left.svg" => Some(PH_CHEVRON_LEFT),
             "icons/chevron-right.svg" => Some(PH_CHEVRON_RIGHT),
             "icons/chevron-down.svg" => Some(PH_CHEVRON_DOWN),
+            "icons/chevron-up.svg" => Some(PH_CHEVRON_UP),
             "icons/sliders.svg" => Some(PH_SLIDERS),
             "icons/devices.svg" => Some(PH_DEVICES),
             "icons/sign-out.svg" => Some(PH_SIGN_OUT),
@@ -175,6 +179,7 @@ impl AssetSource for LoomAssets {
             "icons/loom-bottom-white.svg".into(),
             "images/gradient.jpeg".into(),
             "images/playlist-empty.jpg".into(),
+            "images/book-paper.jpg".into(),
             "icons/discord.svg".into(),
             "icons/google-blue.svg".into(),
             "icons/google-green.svg".into(),
@@ -212,6 +217,7 @@ impl AssetSource for LoomAssets {
             "icons/chevron-left.svg".into(),
             "icons/chevron-right.svg".into(),
             "icons/chevron-down.svg".into(),
+            "icons/chevron-up.svg".into(),
             "icons/sliders.svg".into(),
             "icons/devices.svg".into(),
             "icons/sign-out.svg".into(),

@@ -1,6 +1,7 @@
 use rodio::{OutputStream, Sink, Source};
+use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -24,6 +25,44 @@ pub struct SymphoniaSource {
     sample_idx: usize,
     channels: u16,
     sample_rate: u32,
+}
+
+/// Fast (<1ms) container duration probe so the downloader can reject truncated/preview streams
+/// before starting playback.
+pub fn probe_duration_ms(bytes: &[u8]) -> Option<u64> {
+    let mut hint = Hint::new();
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        hint.with_extension("m4a");
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        hint.with_extension("mp3");
+    } else if bytes.starts_with(b"OggS") {
+        hint.with_extension("ogg");
+    }
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)?;
+    let n_frames = track.codec_params.n_frames?;
+    let sr = track.codec_params.sample_rate? as u64;
+    if sr == 0 || n_frames == 0 {
+        return None;
+    }
+    Some((n_frames.saturating_mul(1000)) / sr)
 }
 
 impl SymphoniaSource {
@@ -90,9 +129,25 @@ impl SymphoniaSource {
         self.sample_buf.clear();
         self.sample_idx = 0;
 
+        let mut consecutive_errors = 0u32;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    consecutive_errors += 1;
+                    if consecutive_errors > 16 {
+                        return false;
+                    }
+                    continue;
+                }
+                Err(SymphoniaError::DecodeError(_)) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > 16 {
+                        return false;
+                    }
+                    continue;
+                }
                 Err(_) => return false,
             };
             if packet.track_id() != self.track_id {
@@ -100,6 +155,7 @@ impl SymphoniaSource {
             }
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
+                    consecutive_errors = 0;
                     let spec = *decoded.spec();
                     self.channels = spec.channels.count() as u16;
                     self.sample_rate = spec.rate;
@@ -110,7 +166,21 @@ impl SymphoniaSource {
                         return true;
                     }
                 }
-                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    consecutive_errors += 1;
+                    if consecutive_errors > 16 {
+                        return false;
+                    }
+                    continue;
+                }
+                Err(SymphoniaError::DecodeError(_)) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > 16 {
+                        return false;
+                    }
+                    continue;
+                }
                 Err(_) => return false,
             }
         }
@@ -169,6 +239,715 @@ impl Source for SymphoniaSource {
     }
 }
 
+// ─── Real-Time Studio Audio FX (Speed, Pitch Shift, Vinyl Link, Stereo Reverb) ──
+
+pub const EQ_BAND_FREQS: [f32; 10] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+pub struct AudioFxShared {
+    speed_bits: AtomicU32,
+    pitch_st_bits: AtomicU32,
+    link_speed_pitch: AtomicBool,
+    reverb_enabled: AtomicBool,
+    eq_enabled: AtomicBool,
+    eq_bands_bits: [AtomicU32; 10],
+}
+
+impl AudioFxShared {
+    fn new() -> Self {
+        Self {
+            speed_bits: AtomicU32::new(1.0f32.to_bits()),
+            pitch_st_bits: AtomicU32::new(0.0f32.to_bits()),
+            link_speed_pitch: AtomicBool::new(true),
+            reverb_enabled: AtomicBool::new(false),
+            eq_enabled: AtomicBool::new(false),
+            eq_bands_bits: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+        }
+    }
+
+    fn speed(&self) -> f32 {
+        f32::from_bits(self.speed_bits.load(Ordering::Relaxed)).clamp(0.5, 2.0)
+    }
+
+    fn pitch_st(&self) -> f32 {
+        f32::from_bits(self.pitch_st_bits.load(Ordering::Relaxed)).clamp(-12.0, 12.0)
+    }
+
+    fn linked(&self) -> bool {
+        self.link_speed_pitch.load(Ordering::Relaxed)
+    }
+
+    fn reverb(&self) -> bool {
+        self.reverb_enabled.load(Ordering::Relaxed)
+    }
+
+    fn eq_enabled(&self) -> bool {
+        self.eq_enabled.load(Ordering::Relaxed)
+    }
+
+    fn eq_bands(&self) -> [f32; 10] {
+        std::array::from_fn(|i| {
+            f32::from_bits(self.eq_bands_bits[i].load(Ordering::Relaxed)).clamp(-12.0, 12.0)
+        })
+    }
+}
+
+/// Robert Bristow-Johnson (RBJ) Audio EQ Cookbook stereo biquad filter (Direct Form II Transposed).
+#[derive(Clone, Copy)]
+struct StereoBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1_l: f32,
+    z2_l: f32,
+    z1_r: f32,
+    z2_r: f32,
+}
+
+impl StereoBiquad {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1_l: 0.0,
+            z2_l: 0.0,
+            z1_r: 0.0,
+            z2_r: 0.0,
+        }
+    }
+
+    fn update_low_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
+        if gain_db.abs() < 0.02 {
+            self.set_bypass_coeffs();
+            return;
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * (freq.min(sr * 0.45) / sr);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * 2.0f32.sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    fn update_peaking(&mut self, sr: f32, freq: f32, q: f32, gain_db: f32) {
+        if gain_db.abs() < 0.02 {
+            self.set_bypass_coeffs();
+            return;
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * (freq.min(sr * 0.45) / sr);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    fn update_high_shelf(&mut self, sr: f32, freq: f32, gain_db: f32) {
+        if gain_db.abs() < 0.02 {
+            self.set_bypass_coeffs();
+            return;
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = std::f32::consts::TAU * (freq.min(sr * 0.45) / sr);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / 2.0 * 2.0f32.sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    fn set_bypass_coeffs(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let out_l = self.b0 * in_l + self.z1_l;
+        self.z1_l = self.b1 * in_l - self.a1 * out_l + self.z2_l;
+        self.z2_l = self.b2 * in_l - self.a2 * out_l;
+
+        let out_r = self.b0 * in_r + self.z1_r;
+        self.z1_r = self.b1 * in_r - self.a1 * out_r + self.z2_r;
+        self.z2_r = self.b2 * in_r - self.a2 * out_r;
+
+        (out_l, out_r)
+    }
+
+    fn clear_state(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+}
+
+/// Real-time 10-band studio graphic equalizer with automatic headroom compensation & soft limiter.
+struct TenBandEq {
+    sample_rate: f32,
+    filters: [StereoBiquad; 10],
+    last_gains: [f32; 10],
+    preamp: f32,
+}
+
+impl TenBandEq {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: sample_rate.max(22_050) as f32,
+            filters: [StereoBiquad::identity(); 10],
+            last_gains: [0.0; 10],
+            preamp: 1.0,
+        }
+    }
+
+    fn sync_gains(&mut self, gains: [f32; 10]) {
+        let mut changed = false;
+        for i in 0..10 {
+            if (gains[i] - self.last_gains[i]).abs() > 0.01 {
+                changed = true;
+                self.last_gains[i] = gains[i];
+                let sr = self.sample_rate;
+                let freq = EQ_BAND_FREQS[i];
+                if i == 0 {
+                    self.filters[i].update_low_shelf(sr, freq, gains[i]);
+                } else if i == 9 {
+                    self.filters[i].update_high_shelf(sr, freq, gains[i]);
+                } else {
+                    self.filters[i].update_peaking(sr, freq, 1.414, gains[i]);
+                }
+            }
+        }
+        if changed {
+            let max_boost = gains.iter().copied().fold(0.0f32, f32::max);
+            // Gentle headroom compensation so big bass/treble boosts stay punchy without harsh clipping
+            self.preamp = 10.0f32.powf((-max_boost * 0.42) / 20.0);
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let mut l = in_l * self.preamp;
+        let mut r = in_r * self.preamp;
+        for f in &mut self.filters {
+            let (nl, nr) = f.process(l, r);
+            l = nl;
+            r = nr;
+        }
+        // Silky soft-clipping ceiling safeguard
+        let soft = |x: f32| {
+            if x.abs() > 0.88 {
+                x.signum() * (0.88 + 0.11 * ((x.abs() - 0.88) / 0.11).tanh())
+            } else {
+                x
+            }
+        };
+        (soft(l), soft(r))
+    }
+
+    fn clear(&mut self) {
+        for f in &mut self.filters {
+            f.clear_state();
+        }
+    }
+}
+
+struct CombFilter {
+    buf: Vec<f32>,
+    idx: usize,
+    filter_store: f32,
+}
+
+impl CombFilter {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(16)],
+            idx: 0,
+            filter_store: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
+        let output = self.buf[self.idx];
+        self.filter_store = output * (1.0 - damp) + self.filter_store * damp;
+        self.buf[self.idx] = input + self.filter_store * feedback;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.filter_store = 0.0;
+        self.idx = 0;
+    }
+}
+
+struct AllpassFilter {
+    buf: Vec<f32>,
+    idx: usize,
+}
+
+impl AllpassFilter {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: vec![0.0; len.max(16)],
+            idx: 0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let bufout = self.buf[self.idx];
+        let output = -input + bufout;
+        self.buf[self.idx] = input + bufout * 0.5;
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.idx = 0;
+    }
+}
+
+/// Lush Freeverb-style stereo ambient reverberator tuned for Slowed + Reverb & atmospheric depth.
+struct StereoReverb {
+    combs_l: [CombFilter; 4],
+    combs_r: [CombFilter; 4],
+    allpass_l: [AllpassFilter; 2],
+    allpass_r: [AllpassFilter; 2],
+    wet_mix: f32,
+}
+
+impl StereoReverb {
+    fn new(sample_rate: u32) -> Self {
+        let scale = (sample_rate.max(22_050) as f32) / 44_100.0;
+        let s = |n: usize| ((n as f32 * scale).round() as usize).max(32);
+        Self {
+            combs_l: [
+                CombFilter::new(s(1116)),
+                CombFilter::new(s(1188)),
+                CombFilter::new(s(1277)),
+                CombFilter::new(s(1356)),
+            ],
+            combs_r: [
+                CombFilter::new(s(1116 + 23)),
+                CombFilter::new(s(1188 + 23)),
+                CombFilter::new(s(1277 + 23)),
+                CombFilter::new(s(1356 + 23)),
+            ],
+            allpass_l: [AllpassFilter::new(s(556)), AllpassFilter::new(s(441))],
+            allpass_r: [
+                AllpassFilter::new(s(556 + 23)),
+                AllpassFilter::new(s(441 + 23)),
+            ],
+            wet_mix: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, in_l: f32, in_r: f32, enabled: bool) -> (f32, f32) {
+        let target_wet = if enabled { 0.34 } else { 0.0 };
+        // Smooth 40ms click-free glide on toggle
+        self.wet_mix += (target_wet - self.wet_mix) * 0.0018;
+        if self.wet_mix < 0.0002 && !enabled {
+            return (in_l, in_r);
+        }
+
+        let mono = (in_l + in_r) * 0.018;
+        let feedback = 0.855;
+        let damp = 0.28;
+
+        let mut out_l = 0.0f32;
+        let mut out_r = 0.0f32;
+        for c in &mut self.combs_l {
+            out_l += c.process(mono, feedback, damp);
+        }
+        for c in &mut self.combs_r {
+            out_r += c.process(mono, feedback, damp);
+        }
+        for a in &mut self.allpass_l {
+            out_l = a.process(out_l);
+        }
+        for a in &mut self.allpass_r {
+            out_r = a.process(out_r);
+        }
+
+        let dry = 1.0 - self.wet_mix * 0.35;
+        let wet = self.wet_mix * 1.45;
+        let l = (in_l * dry + out_l * wet).clamp(-0.99, 0.99);
+        let r = (in_r * dry + out_r * wet).clamp(-0.99, 0.99);
+        (l, r)
+    }
+
+    fn clear(&mut self) {
+        for c in &mut self.combs_l {
+            c.clear();
+        }
+        for c in &mut self.combs_r {
+            c.clear();
+        }
+        for a in &mut self.allpass_l {
+            a.clear();
+        }
+        for a in &mut self.allpass_r {
+            a.clear();
+        }
+    }
+}
+
+const GRAIN_LEN: usize = 2048;
+const GRAIN_HOP: usize = GRAIN_LEN / 2;
+
+/// Real-time stereo DSP wrapper around `SymphoniaSource`:
+/// - Vinyl/Tape mode (`link_speed_pitch = true`): pure Catmull-Rom cubic resampling
+/// - Independent mode (`link_speed_pitch = false`): stereo-phase-locked dual-Hann OLA time+pitch processor
+/// - Click-free stereo Freeverb ambient reverb
+/// - Accurate source-timeline position reporting (keeps lyrics 100% synced at any speed!)
+pub struct FxSource {
+    inner: SymphoniaSource,
+    fx: Arc<AudioFxShared>,
+    pos_ms_atomic: Arc<AtomicU64>,
+    sample_rate: u32,
+    src_channels: u16,
+    ring: VecDeque<(f32, f32)>,
+    ring_base_frame: u64,
+    inner_eof: bool,
+    // Timeline cursor in source frames
+    read_pos: f64,
+    // Independent OLA dual-grain state
+    ola_active: bool,
+    grain_phase: usize,
+    grain_a_pos: f64,
+    grain_b_pos: f64,
+    hann: Vec<f32>,
+    // 10-Band Equalizer + Stereo reverb + output interleave queue
+    eq: TenBandEq,
+    reverb: StereoReverb,
+    pending_r: Option<f32>,
+    tail_frames_left: usize,
+}
+
+impl FxSource {
+    fn new(inner: SymphoniaSource, fx: Arc<AudioFxShared>, pos_ms_atomic: Arc<AtomicU64>) -> Self {
+        let sample_rate = inner.sample_rate().max(22_050);
+        let src_channels = inner.channels().max(1);
+        let hann: Vec<f32> = (0..GRAIN_LEN)
+            .map(|i| {
+                let t = (i as f32) / (GRAIN_LEN as f32);
+                0.5 * (1.0 - (std::f32::consts::TAU * t).cos())
+            })
+            .collect();
+
+        let mut s = Self {
+            inner,
+            fx,
+            pos_ms_atomic,
+            sample_rate,
+            src_channels,
+            ring: VecDeque::with_capacity(16_384),
+            ring_base_frame: 0,
+            inner_eof: false,
+            read_pos: 0.0,
+            ola_active: false,
+            grain_phase: 0,
+            grain_a_pos: 0.0,
+            grain_b_pos: 0.0,
+            hann,
+            eq: TenBandEq::new(sample_rate),
+            reverb: StereoReverb::new(sample_rate),
+            pending_r: None,
+            tail_frames_left: 0,
+        };
+        s.fill_ring_to(GRAIN_LEN * 4);
+        s
+    }
+
+    fn pull_source_frame(&mut self) -> Option<(f32, f32)> {
+        if self.src_channels == 1 {
+            let s = self.inner.next()?;
+            Some((s, s))
+        } else {
+            let l = self.inner.next()?;
+            let r = self.inner.next().unwrap_or(l);
+            // Skip any extra surround channels if >2
+            for _ in 2..self.src_channels {
+                let _ = self.inner.next();
+            }
+            Some((l, r))
+        }
+    }
+
+    fn fill_ring_to(&mut self, target_frame_ahead: usize) {
+        if self.inner_eof {
+            return;
+        }
+        let needed_abs = (self.read_pos.max(0.0) as u64) + target_frame_ahead as u64;
+        while self.ring_base_frame + (self.ring.len() as u64) < needed_abs {
+            if let Some(frame) = self.pull_source_frame() {
+                self.ring.push_back(frame);
+            } else {
+                self.inner_eof = true;
+                break;
+            }
+        }
+    }
+
+    fn trim_ring(&mut self) {
+        let earliest = if self.ola_active {
+            self.read_pos.min(self.grain_a_pos).min(self.grain_b_pos)
+        } else {
+            self.read_pos
+        };
+        let min_keep = (earliest - 2048.0).max(0.0) as u64;
+        while self.ring_base_frame < min_keep && self.ring.len() > 4096 {
+            self.ring.pop_front();
+            self.ring_base_frame += 1;
+        }
+    }
+
+    #[inline]
+    fn sample_ring_at(&self, abs_idx: i64) -> (f32, f32) {
+        if self.ring.is_empty() {
+            return (0.0, 0.0);
+        }
+        let rel = abs_idx - (self.ring_base_frame as i64);
+        if rel <= 0 {
+            self.ring[0]
+        } else if (rel as usize) >= self.ring.len() {
+            self.ring[self.ring.len() - 1]
+        } else {
+            self.ring[rel as usize]
+        }
+    }
+
+    /// Catmull-Rom cubic interpolation for silky-smooth vinyl resampling & pitch shifting.
+    #[inline]
+    fn read_cubic(&self, pos: f64) -> (f32, f32) {
+        let i = pos.floor() as i64;
+        let t = (pos - (i as f64)) as f32;
+        let (l0, r0) = self.sample_ring_at(i - 1);
+        let (l1, r1) = self.sample_ring_at(i);
+        let (l2, r2) = self.sample_ring_at(i + 1);
+        let (l3, r3) = self.sample_ring_at(i + 2);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let interp = |y0: f32, y1: f32, y2: f32, y3: f32| {
+            0.5 * ((2.0 * y1)
+                + (-y0 + y2) * t
+                + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+        };
+        (interp(l0, l1, l2, l3), interp(r0, r1, r2, r3))
+    }
+
+    /// WSOLA-lite phase alignment: nudges the new grain start by ±160 samples to match the active grain's waveform phase.
+    fn align_grain_start(&self, target: f64, reference: f64) -> f64 {
+        let ref_i = reference.floor() as i64;
+        let tgt_i = target.floor() as i64;
+        let mut best_offset = 0i64;
+        let mut best_corr = f32::NEG_INFINITY;
+        for off in (-160..=160).step_by(8) {
+            let mut corr = 0.0f32;
+            for k in (0..96).step_by(4) {
+                let (rl, rr) = self.sample_ring_at(ref_i + k);
+                let (tl, tr) = self.sample_ring_at(tgt_i + off + k);
+                corr += (rl + rr) * (tl + tr);
+            }
+            if corr > best_corr {
+                best_corr = corr;
+                best_offset = off;
+            }
+        }
+        (target + best_offset as f64).max(self.ring_base_frame as f64)
+    }
+
+    fn next_stereo_frame(&mut self) -> Option<(f32, f32)> {
+        let speed = self.fx.speed();
+        let pitch_st = self.fx.pitch_st();
+        let linked = self.fx.linked();
+        let reverb_on = self.fx.reverb();
+
+        let pitch_ratio = if linked {
+            speed
+        } else {
+            2.0f32.powf(pitch_st / 12.0)
+        };
+
+        self.fill_ring_to(GRAIN_LEN * 4);
+        let max_avail = (self.ring_base_frame + self.ring.len() as u64) as f64;
+
+        if self.inner_eof && self.read_pos >= max_avail {
+            if reverb_on && self.tail_frames_left == 0 {
+                self.tail_frames_left = (self.sample_rate as usize) / 2;
+            }
+            if self.tail_frames_left > 0 {
+                self.tail_frames_left -= 1;
+                return Some(self.reverb.process(0.0, 0.0, reverb_on));
+            }
+            return None;
+        }
+
+        let need_ola = !linked && (speed - pitch_ratio).abs() > 0.002;
+        let (dry_l, dry_r) = if !need_ola {
+            self.ola_active = false;
+            let sample = if (pitch_ratio - 1.0).abs() < 0.0005 {
+                self.sample_ring_at(self.read_pos.floor() as i64)
+            } else {
+                self.read_cubic(self.read_pos)
+            };
+            self.read_pos += pitch_ratio as f64;
+            sample
+        } else {
+            if !self.ola_active {
+                self.ola_active = true;
+                self.grain_phase = 0;
+                self.grain_a_pos = self.read_pos;
+                self.grain_b_pos = self.read_pos;
+            }
+            let pa = self.grain_phase;
+            let pb = (self.grain_phase + GRAIN_HOP) % GRAIN_LEN;
+            let wa = self.hann[pa];
+            let wb = self.hann[pb];
+
+            let (al, ar) = self.read_cubic(self.grain_a_pos);
+            let (bl, br) = self.read_cubic(self.grain_b_pos);
+            let out = (al * wa + bl * wb, ar * wa + br * wb);
+
+            self.grain_a_pos += pitch_ratio as f64;
+            self.grain_b_pos += pitch_ratio as f64;
+            self.read_pos += speed as f64;
+            self.grain_phase = (self.grain_phase + 1) % GRAIN_LEN;
+
+            if self.grain_phase == 0 {
+                self.grain_a_pos = self.align_grain_start(self.read_pos, self.grain_b_pos);
+            } else if self.grain_phase == GRAIN_HOP {
+                self.grain_b_pos = self.align_grain_start(self.read_pos, self.grain_a_pos);
+            }
+            out
+        };
+
+        self.trim_ring();
+
+        // Update accurate source-timeline playback position for seekbar & 120fps Live Lyrics!
+        let pos_ms = ((self.read_pos.max(0.0) * 1000.0) / (self.sample_rate as f64)) as u64;
+        self.pos_ms_atomic.store(pos_ms, Ordering::Relaxed);
+
+        let (eq_l, eq_r) = if self.fx.eq_enabled() {
+            self.eq.sync_gains(self.fx.eq_bands());
+            self.eq.process(dry_l, dry_r)
+        } else {
+            (dry_l, dry_r)
+        };
+
+        Some(self.reverb.process(eq_l, eq_r, reverb_on))
+    }
+}
+
+impl Iterator for FxSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(r) = self.pending_r.take() {
+            return Some(r);
+        }
+        let (l, r) = self.next_stereo_frame()?;
+        self.pending_r = Some(r);
+        Some(l)
+    }
+}
+
+impl Source for FxSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(pos)?;
+        let target_frame = (pos.as_secs_f64() * (self.sample_rate as f64)).round() as u64;
+        self.ring.clear();
+        self.ring_base_frame = target_frame;
+        self.inner_eof = false;
+        self.read_pos = target_frame as f64;
+        self.grain_a_pos = target_frame as f64;
+        self.grain_b_pos = target_frame as f64;
+        self.grain_phase = 0;
+        self.ola_active = false;
+        self.pending_r = None;
+        self.tail_frames_left = 0;
+        self.eq.clear();
+        self.reverb.clear();
+        self.pos_ms_atomic
+            .store(pos.as_millis() as u64, Ordering::SeqCst);
+        self.fill_ring_to(GRAIN_LEN * 4);
+        Ok(())
+    }
+}
+
 enum AudioCmd {
     LoadAndPlay { bytes: Vec<u8>, volume: f32 },
     Play,
@@ -186,6 +965,7 @@ pub struct AudioEngine {
     is_playing: Arc<AtomicBool>,
     has_track: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    fx: Arc<AudioFxShared>,
 }
 
 impl AudioEngine {
@@ -195,11 +975,13 @@ impl AudioEngine {
         let is_playing = Arc::new(AtomicBool::new(false));
         let has_track = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let fx = Arc::new(AudioFxShared::new());
 
         let pos_c = Arc::clone(&position_ms);
         let playing_c = Arc::clone(&is_playing);
         let has_c = Arc::clone(&has_track);
         let fin_c = Arc::clone(&finished);
+        let fx_c = Arc::clone(&fx);
 
         thread::Builder::new()
             .name("loom-audio".into())
@@ -222,8 +1004,13 @@ impl AudioEngine {
                                 match SymphoniaSource::from_bytes(bytes) {
                                     Ok(source) => {
                                         if let Ok(new_sink) = Sink::try_new(&stream_handle) {
+                                            let fx_source = FxSource::new(
+                                                source,
+                                                Arc::clone(&fx_c),
+                                                Arc::clone(&pos_c),
+                                            );
                                             new_sink.set_volume(volume.clamp(0.0, 1.5));
-                                            new_sink.append(source);
+                                            new_sink.append(fx_source);
                                             new_sink.play();
                                             has_c.store(true, Ordering::SeqCst);
                                             playing_c.store(true, Ordering::SeqCst);
@@ -277,9 +1064,6 @@ impl AudioEngine {
                                 playing_c.store(false, Ordering::SeqCst);
                                 fin_c.store(true, Ordering::SeqCst);
                             }
-                        } else {
-                            let ms = s.get_pos().as_millis() as u64;
-                            pos_c.store(ms, Ordering::Relaxed);
                         }
                     }
 
@@ -294,6 +1078,27 @@ impl AudioEngine {
             is_playing,
             has_track,
             finished,
+            fx,
+        }
+    }
+
+    pub fn set_fx(&self, speed: f32, pitch_st: f32, link_speed_pitch: bool, reverb: bool) {
+        self.fx
+            .speed_bits
+            .store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
+        self.fx
+            .pitch_st_bits
+            .store(pitch_st.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
+        self.fx
+            .link_speed_pitch
+            .store(link_speed_pitch, Ordering::Relaxed);
+        self.fx.reverb_enabled.store(reverb, Ordering::Relaxed);
+    }
+
+    pub fn set_eq(&self, enabled: bool, bands_db: [f32; 10]) {
+        self.fx.eq_enabled.store(enabled, Ordering::Relaxed);
+        for (i, &db) in bands_db.iter().enumerate() {
+            self.fx.eq_bands_bits[i].store(db.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
         }
     }
 

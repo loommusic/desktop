@@ -1061,6 +1061,7 @@ pub fn fetch_remote_image(url: &str) -> Result<(gpui::ImageFormat, Vec<u8>), Str
 
 pub struct AmbientBackdropData {
     pub base_rgb: u32,
+    pub accent_rgbs: Vec<u32>,
     pub orb_pngs: Vec<Vec<u8>>,
 }
 
@@ -1188,6 +1189,7 @@ pub fn build_ambient_backdrop(raw_bytes: &[u8]) -> Option<AmbientBackdropData> {
     ];
 
     let mut orb_pngs = Vec::with_capacity(5);
+    let mut accent_rgbs = Vec::with_capacity(4);
     let mut avg_r = 0.0f32;
     let mut avg_g = 0.0f32;
     let mut avg_b = 0.0f32;
@@ -1233,6 +1235,9 @@ pub fn build_ambient_backdrop(raw_bytes: &[u8]) -> Option<AmbientBackdropData> {
         let cb = best_rgb.2 * 0.68 + mb * 0.32;
         let (h_shift, sat_m, target_l, alpha) = orb_specs[idx];
         let (or, og, ob) = style_orb_color(cr, cg, cb, h_shift, sat_m, target_l);
+        // Brighter edge-glow accent color derived directly from this cover quadrant
+        let (er, eg, eb) = style_orb_color(cr, cg, cb, h_shift * 0.4, sat_m * 1.15, 0.56);
+        accent_rgbs.push(((er as u32) << 16) | ((eg as u32) << 8) | (eb as u32));
         if let Some(png) = make_radial_orb_png(or, og, ob, alpha) {
             orb_pngs.push(png);
         }
@@ -1248,7 +1253,11 @@ pub fn build_ambient_backdrop(raw_bytes: &[u8]) -> Option<AmbientBackdropData> {
     let (br, bg, bb) = style_orb_color(avg_r, avg_g, avg_b, 0.0, 1.20, 0.13);
     let base_rgb = ((br as u32) << 16) | ((bg as u32) << 8) | (bb as u32);
 
-    Some(AmbientBackdropData { base_rgb, orb_pngs })
+    Some(AmbientBackdropData {
+        base_rgb,
+        accent_rgbs,
+        orb_pngs,
+    })
 }
 
 pub fn open_system_browser(url: &str) -> Result<(), String> {

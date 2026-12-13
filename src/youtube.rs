@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::ApiTrack;
 
@@ -20,7 +21,9 @@ const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (
 const IOS_VERSION: &str = "20.10.4";
 const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
+#[allow(dead_code)]
 const TV_VERSION: &str = "7.20250319.10.00";
+#[allow(dead_code)]
 const TV_UA: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +196,7 @@ pub fn poll_device_auth_once(device_code: &str) -> Result<Option<YouTubeAuthStat
     Ok(Some(state))
 }
 
+#[allow(dead_code)]
 fn get_valid_access_token() -> Option<String> {
     let mut state = load_youtube_auth()?;
     if let Some(tok) = &state.access_token {
@@ -573,7 +577,8 @@ pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
 }
 
 /// Resolve and download playable audio trying the cached videoId first, then automatically
-/// falling back to alternate official videoIds if a Topic upload returns LOGIN_REQUIRED!
+/// falling back to alternate official videoIds if a Topic upload returns LOGIN_REQUIRED,
+/// a truncated/partial preview, or a suspiciously short clip!
 pub fn resolve_track_audio_with_fallback(
     track: &ApiTrack,
     cached_vid: Option<String>,
@@ -581,25 +586,70 @@ pub fn resolve_track_audio_with_fallback(
 ) -> Result<(String, ResolvedAudio, Vec<u8>), String> {
     let mut tried: Vec<String> = Vec::new();
     let mut last_err = "Could not resolve playable audio stream.".to_string();
+    let mut best_partial: Option<(String, ResolvedAudio, Vec<u8>)> = None;
+
+    let is_suspiciously_short = |resolved: &ResolvedAudio, bytes: &[u8]| -> bool {
+        if resolved.is_partial_preview {
+            return true;
+        }
+        if track.duration_ms > 45_000 {
+            let measured = crate::audio::probe_duration_ms(bytes)
+                .filter(|&d| d > 0)
+                .unwrap_or(resolved.duration_ms);
+            if measured > 0 && measured + 20_000 < track.duration_ms {
+                return true;
+            }
+        }
+        false
+    };
+
+    let consider_candidate =
+        |vid: String,
+         best_partial: &mut Option<(String, ResolvedAudio, Vec<u8>)>,
+         last_err: &mut String|
+         -> Option<(String, ResolvedAudio, Vec<u8>)> {
+            match resolve_and_download_audio(&vid, quality) {
+                Ok((resolved, bytes)) => {
+                    if !is_suspiciously_short(&resolved, &bytes) {
+                        return Some((vid, resolved, bytes));
+                    }
+                    let replace = best_partial
+                        .as_ref()
+                        .map(|(_, _, prev)| bytes.len() > prev.len())
+                        .unwrap_or(true);
+                    if replace {
+                        *best_partial = Some((vid, resolved, bytes));
+                    }
+                    None
+                }
+                Err(e) => {
+                    *last_err = e;
+                    None
+                }
+            }
+        };
 
     if let Some(vid) = cached_vid {
         tried.push(vid.clone());
-        match resolve_and_download_audio(&vid, quality) {
-            Ok((resolved, bytes)) => return Ok((vid, resolved, bytes)),
-            Err(e) => last_err = e,
+        if let Some(full) = consider_candidate(vid, &mut best_partial, &mut last_err) {
+            return Ok(full);
         }
     }
 
-    let candidates = find_youtube_video_candidates(track)?;
-    for vid in candidates {
-        if tried.contains(&vid) {
-            continue;
+    if let Ok(candidates) = find_youtube_video_candidates(track) {
+        for vid in candidates {
+            if tried.contains(&vid) {
+                continue;
+            }
+            tried.push(vid.clone());
+            if let Some(full) = consider_candidate(vid, &mut best_partial, &mut last_err) {
+                return Ok(full);
+            }
         }
-        tried.push(vid.clone());
-        match resolve_and_download_audio(&vid, quality) {
-            Ok((resolved, bytes)) => return Ok((vid, resolved, bytes)),
-            Err(e) => last_err = e,
-        }
+    }
+
+    if let Some(partial) = best_partial {
+        return Ok(partial);
     }
 
     Err(last_err)
@@ -1564,7 +1614,9 @@ fn collect_stream_candidates(
         .collect()
 }
 
-fn fetch_visitor_id() -> Option<String> {
+static VISITOR_ID_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+
+fn fetch_visitor_id_fresh() -> Option<String> {
     let body = serde_json::json!({
         "context": {
             "client": {
@@ -1580,19 +1632,54 @@ fn fetch_visitor_id() -> Option<String> {
             }
         }
     });
-    let mut res = http_agent(8)
-        .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-        .header("User-Agent", VISIONOS_UA)
-        .header("X-YouTube-Client-Name", "101")
-        .header("X-YouTube-Client-Version", VISIONOS_VERSION)
-        .send_json(&body)
-        .ok()?;
-    let text = res.body_mut().read_to_string().ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    json.get("responseContext")?
-        .get("visitorData")?
-        .as_str()
-        .map(String::from)
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(180 * attempt));
+        }
+        let Ok(mut res) = http_agent(10)
+            .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .header("User-Agent", VISIONOS_UA)
+            .header("X-YouTube-Client-Name", "101")
+            .header("X-YouTube-Client-Version", VISIONOS_VERSION)
+            .send_json(&body)
+        else {
+            continue;
+        };
+        let Ok(text) = res.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(vid) = json
+            .get("responseContext")
+            .and_then(|rc| rc.get("visitorData"))
+            .and_then(|v| v.as_str())
+        {
+            if !vid.is_empty() {
+                return Some(vid.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn get_visitor_id(force_refresh: bool) -> Option<String> {
+    let cache = VISITOR_ID_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, ref vid)) = *guard {
+                if ts.elapsed() < Duration::from_secs(600) {
+                    return Some(vid.clone());
+                }
+            }
+        }
+    }
+    let fresh = fetch_visitor_id_fresh()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    Some(fresh)
 }
 
 fn request_player(
@@ -1631,34 +1718,7 @@ fn request_player(
     serde_json::from_str(&text).ok()
 }
 
-/// Resolve and download playable audio bytes using ANDROID_VR (primary), TVHTML5 (OAuth), and IOS fallback
-pub fn resolve_and_download_audio(
-    video_id: &str,
-    quality: &str,
-) -> Result<(ResolvedAudio, Vec<u8>), String> {
-    let access_token = get_valid_access_token();
-    let visitor_id = fetch_visitor_id();
-    let endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
-
-    // Build client list:
-    // 1. ANDROID_VR (Meta Quest 3) — direct URLs (both adaptive M4A & progressive MP4 itag 18)
-    // 2. TVHTML5 — especially reliable when YouTube OAuth2 is connected
-    // 3. IOS — fallback
-    let mut vr_client = serde_json::json!({
-        "clientName": "ANDROID_VR",
-        "clientVersion": ANDROID_VR_VERSION,
-        "deviceMake": "Oculus",
-        "deviceModel": "Quest 3",
-        "osName": "Android",
-        "osVersion": "12L",
-        "androidSdkVersion": 32,
-        "hl": "en",
-        "gl": "US"
-    });
-    if let Some(vid) = &visitor_id {
-        vr_client["visitorData"] = serde_json::json!(vid);
-    }
-
+fn build_visionos_body(video_id: &str, visitor_id: Option<&str>) -> serde_json::Value {
     let mut visionos_client = serde_json::json!({
         "clientName": "VISIONOS",
         "clientVersion": VISIONOS_VERSION,
@@ -1670,113 +1730,143 @@ pub fn resolve_and_download_audio(
         "hl": "en",
         "gl": "US"
     });
-    if let Some(vid) = &visitor_id {
+    if let Some(vid) = visitor_id {
         visionos_client["visitorData"] = serde_json::json!(vid);
     }
+    serde_json::json!({
+        "videoId": video_id,
+        "context": { "client": visionos_client },
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    })
+}
 
-    let visionos_entry = (
-        "VISIONOS",
-        "101",
-        VISIONOS_VERSION,
-        VISIONOS_UA,
-        serde_json::json!({
-            "videoId": video_id,
-            "context": { "client": visionos_client },
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        }),
-        false,
-        false,
-    );
-
-    let tv_entry = (
-        "TVHTML5",
-        "7",
-        TV_VERSION,
-        TV_UA,
-        serde_json::json!({
-            "videoId": video_id,
-            "context": {
-                "client": {
-                    "clientName": "TVHTML5",
-                    "clientVersion": TV_VERSION,
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        }),
-        true,
-        true,
-    );
-
-    let vr_entry = (
-        "ANDROID_VR",
-        "28",
-        ANDROID_VR_VERSION,
-        ANDROID_VR_UA,
-        serde_json::json!({
-            "videoId": video_id,
-            "context": { "client": vr_client },
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        }),
-        false,
-        false,
-    );
-
-    let ios_entry = (
-        "IOS",
-        "5",
-        IOS_VERSION,
-        IOS_UA,
-        serde_json::json!({
-            "videoId": video_id,
-            "context": {
-                "client": {
-                    "clientName": "IOS",
-                    "clientVersion": IOS_VERSION,
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        }),
-        false,
-        false,
-    );
-
-    // VISIONOS streams 100% full tracks with zero login & zero 1 MiB cap!
-    // When YouTube OAuth2 is connected, TVHTML5 is also prioritized as an authenticated boost.
-    let clients = if access_token.is_some() {
-        vec![tv_entry, visionos_entry, vr_entry, ios_entry]
-    } else {
-        vec![visionos_entry, vr_entry, ios_entry]
-    };
-
+/// Resolve and download playable audio bytes using VISIONOS (full unthrottled stream with automatic
+/// fresh-visitorData retry), with ANDROID_VR and IOS fallbacks.
+pub fn resolve_and_download_audio(
+    video_id: &str,
+    quality: &str,
+) -> Result<(ResolvedAudio, Vec<u8>), String> {
+    let endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
     let mut last_err = "Could not resolve playable audio stream.".to_string();
     let mut best_partial: Option<(ResolvedAudio, Vec<u8>)> = None;
 
-    for (label, cid, cver, ua, body, use_auth, is_web) in clients {
+    // 1. Primary: VISIONOS with cached/fresh visitorData; if attempt 1 fails or returns partial,
+    //    force-refresh a brand-new visitorData and retry VISIONOS before touching capped clients!
+    let mut active_visitor = get_visitor_id(false);
+    for force_refresh in [false, true] {
+        if force_refresh {
+            active_visitor = get_visitor_id(true);
+        }
+        let body = build_visionos_body(video_id, active_visitor.as_deref());
+        let Some(json) = request_player(
+            endpoint,
+            "101",
+            VISIONOS_VERSION,
+            VISIONOS_UA,
+            &body,
+            None,
+            active_visitor.as_deref(),
+            false,
+        ) else {
+            continue;
+        };
+
+        let candidates = collect_stream_candidates(&json, quality);
+        for (url, dur_ms, content_length) in candidates {
+            let mut resolved = ResolvedAudio {
+                video_id: video_id.to_string(),
+                url,
+                user_agent: VISIONOS_UA.to_string(),
+                duration_ms: dur_ms,
+                content_length,
+                client_used: "VISIONOS",
+                is_partial_preview: false,
+            };
+            match download_audio_bytes(&resolved) {
+                Ok((bytes, false)) => return Ok((resolved, bytes)),
+                Ok((bytes, true)) => {
+                    resolved.is_partial_preview = true;
+                    let replace = best_partial
+                        .as_ref()
+                        .map(|(_, prev)| bytes.len() > prev.len())
+                        .unwrap_or(true);
+                    if replace {
+                        best_partial = Some((resolved, bytes));
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+        }
+    }
+
+    // 2. Fallback clients: ANDROID_VR & IOS (only reached if VISIONOS couldn't serve this videoId)
+    let mut vr_client = serde_json::json!({
+        "clientName": "ANDROID_VR",
+        "clientVersion": ANDROID_VR_VERSION,
+        "deviceMake": "Oculus",
+        "deviceModel": "Quest 3",
+        "osName": "Android",
+        "osVersion": "12L",
+        "androidSdkVersion": 32,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vid) = &active_visitor {
+        vr_client["visitorData"] = serde_json::json!(vid);
+    }
+
+    let mut ios_client = serde_json::json!({
+        "clientName": "IOS",
+        "clientVersion": IOS_VERSION,
+        "deviceMake": "Apple",
+        "deviceModel": "iPhone16,2",
+        "osName": "iPhone",
+        "osVersion": "18.3.2.22D82",
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vid) = &active_visitor {
+        ios_client["visitorData"] = serde_json::json!(vid);
+    }
+
+    let fallbacks = [
+        (
+            "ANDROID_VR",
+            "28",
+            ANDROID_VR_VERSION,
+            ANDROID_VR_UA,
+            serde_json::json!({
+                "videoId": video_id,
+                "context": { "client": vr_client },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+        (
+            "IOS",
+            "5",
+            IOS_VERSION,
+            IOS_UA,
+            serde_json::json!({
+                "videoId": video_id,
+                "context": { "client": ios_client },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+        ),
+    ];
+
+    for (label, cid, cver, ua, body) in fallbacks {
         let Some(json) = request_player(
             endpoint,
             cid,
             cver,
             ua,
             &body,
-            if use_auth {
-                access_token.as_deref()
-            } else {
-                None
-            },
-            visitor_id.as_deref(),
-            is_web,
+            None,
+            active_visitor.as_deref(),
+            false,
         ) else {
             continue;
         };
@@ -1793,12 +1883,14 @@ pub fn resolve_and_download_audio(
                 is_partial_preview: false,
             };
             match download_audio_bytes(&resolved) {
-                Ok((bytes, false)) => {
-                    return Ok((resolved, bytes));
-                }
+                Ok((bytes, false)) => return Ok((resolved, bytes)),
                 Ok((bytes, true)) => {
                     resolved.is_partial_preview = true;
-                    if best_partial.is_none() {
+                    let replace = best_partial
+                        .as_ref()
+                        .map(|(_, prev)| bytes.len() > prev.len())
+                        .unwrap_or(true);
+                    if replace {
                         best_partial = Some((resolved, bytes));
                     }
                 }
@@ -1812,6 +1904,16 @@ pub fn resolve_and_download_audio(
     }
 
     Err(last_err)
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    // Example: "bytes 0-1048575/3572475"
+    let slash = header_val.rfind('/')?;
+    let total_str = header_val[slash + 1..].trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
 }
 
 /// Trim a truncated DASH fMP4 buffer to the last complete top-level MP4 box (e.g. moof+mdat)
@@ -1848,57 +1950,138 @@ fn trim_to_complete_mp4_boxes(buf: &mut Vec<u8>) {
     }
 }
 
-/// Download the resolved M4A audio stream in 512 KiB finite chunks.
-/// Returns (bytes, is_partial_preview). When YouTube OAuth2 is connected, downloads 100% of the track.
-/// When unauthenticated and YouTube enforces its 1 MiB GVS cap, returns the valid playable M4A prefix.
+/// Download the resolved M4A audio stream in 1 MiB finite chunks with per-chunk retry and
+/// strict `Content-Range` completeness verification so a truncated file is NEVER silently
+/// returned as a complete track!
 pub fn download_audio_bytes(resolved: &ResolvedAudio) -> Result<(Vec<u8>, bool), String> {
     let agent = http_agent(45);
-    const CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB finite ranges (fast & unthrottled on VISIONOS)
+    const CHUNK_SIZE: u64 = 1024 * 1024; // 1 MiB finite ranges (~60-100ms per chunk on VISIONOS)
     const MAX_BYTES: u64 = 35 * 1024 * 1024;
 
-    let total_len = resolved
+    let mut known_total = resolved
         .content_length
-        .filter(|&l| l > 0 && l <= MAX_BYTES)
-        .unwrap_or(10 * 1024 * 1024);
+        .filter(|&l| l > 0 && l <= MAX_BYTES);
+    let mut total_len = known_total.unwrap_or(12 * 1024 * 1024);
 
-    let mut out = Vec::with_capacity(total_len.min(4 * 1024 * 1024) as usize);
+    let mut out = Vec::with_capacity(total_len.min(6 * 1024 * 1024) as usize);
     let mut offset = 0u64;
     let mut is_partial = false;
 
     while offset < total_len {
         let end = (offset + CHUNK_SIZE - 1).min(total_len - 1);
         let range_hdr = format!("bytes={offset}-{end}");
-        let mut res = agent
-            .get(&resolved.url)
-            .header("User-Agent", &resolved.user_agent)
-            .header("Accept", "*/*")
-            .header("Range", &range_hdr)
-            .call()
-            .map_err(|e| format!("Audio download error: {e}"))?;
 
-        let status = res.status().as_u16();
-        if status == 403 && out.len() >= 256 * 1024 {
-            // Unauthenticated YouTube GVS 1 MiB cap reached — we already have ~65s of valid M4A!
+        let mut chunk_ok: Option<Vec<u8>> = None;
+        let mut hit_gvs_cap = false;
+        let mut last_chunk_err = String::new();
+
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(220 * attempt));
+            }
+            let mut res = match agent
+                .get(&resolved.url)
+                .header("User-Agent", &resolved.user_agent)
+                .header("Accept", "*/*")
+                .header("Range", &range_hdr)
+                .call()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_chunk_err = format!("Audio download error: {e}");
+                    continue;
+                }
+            };
+
+            let status = res.status().as_u16();
+            if status == 416 && offset > 0 {
+                // Reached exact end of stream
+                known_total = Some(offset);
+                total_len = offset;
+                chunk_ok = Some(Vec::new());
+                break;
+            }
+            if status == 403 {
+                if out.len() >= 256 * 1024 {
+                    hit_gvs_cap = true;
+                    break;
+                }
+                last_chunk_err = "Audio stream returned HTTP 403".to_string();
+                break;
+            }
+            if status == 408 || status == 429 || (500..=599).contains(&status) {
+                last_chunk_err = format!("Audio stream transient HTTP {status}");
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("Audio stream returned HTTP {status}"));
+            }
+
+            if let Some(cr) = res
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+            {
+                if cr > 0 && cr <= MAX_BYTES {
+                    known_total = Some(cr);
+                    total_len = cr;
+                }
+            }
+
+            match res
+                .body_mut()
+                .with_config()
+                .limit(CHUNK_SIZE + 65536)
+                .read_to_vec()
+            {
+                Ok(bytes) if !bytes.is_empty() => {
+                    chunk_ok = Some(bytes);
+                    break;
+                }
+                Ok(_) => {
+                    last_chunk_err = "Empty audio chunk received".to_string();
+                    continue;
+                }
+                Err(e) => {
+                    last_chunk_err = format!("Failed reading audio chunk: {e}");
+                    continue;
+                }
+            }
+        }
+
+        if hit_gvs_cap {
             is_partial = true;
             break;
         }
-        if !(200..300).contains(&status) {
-            return Err(format!("Audio stream returned HTTP {status}"));
-        }
 
-        let chunk = res
-            .body_mut()
-            .with_config()
-            .limit(CHUNK_SIZE + 65536)
-            .read_to_vec()
-            .map_err(|e| format!("Failed reading audio chunk: {e}"))?;
+        let Some(chunk) = chunk_ok else {
+            if out.len() >= 256 * 1024 {
+                is_partial = true;
+                break;
+            }
+            return Err(if last_chunk_err.is_empty() {
+                "Failed downloading audio stream.".to_string()
+            } else {
+                last_chunk_err
+            });
+        };
+
         if chunk.is_empty() {
             break;
         }
         offset += chunk.len() as u64;
         out.extend_from_slice(&chunk);
-        if (chunk.len() as u64) < CHUNK_SIZE && resolved.content_length.is_none() {
+
+        if known_total.is_none() && (chunk.len() as u64) < CHUNK_SIZE {
             break;
+        }
+    }
+
+    // Strict completeness check: NEVER silently return a truncated file as `is_partial = false`!
+    if let Some(expected) = known_total {
+        if (out.len() as u64) + 16_384 < expected {
+            is_partial = true;
         }
     }
 
@@ -1947,6 +2130,7 @@ mod tests {
     #[test]
     fn test_live_youtube_vr_playback() {
         for (title, artist, dur) in [
+            ("1987", "Calogero", 218_000u64),
             ("Midnight City", "M83", 244_000u64),
             ("Nouvelles", "PLK", 180_000u64),
         ] {

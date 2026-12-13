@@ -23,6 +23,7 @@ use crate::theme::{
     TEXT_ON_BRAND, TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha, make_inset_shadow,
     make_shadow,
 };
+use crate::views::visual_lyrics::{self, VisualLyricsMode};
 use crate::youtube::{
     self, DeviceAuthChallenge, YtmArtistDetail, YtmCollectionDetail, YtmSearchBundle,
 };
@@ -30,12 +31,14 @@ use crate::youtube::{
 #[derive(Clone)]
 struct AmbientScene {
     base_rgb: u32,
+    accent_rgbs: Vec<u32>,
     orbs: Vec<Arc<Image>>,
 }
 
 #[derive(Debug, Clone)]
 pub enum HomeViewEvent {
     SignOut,
+    InitialDataLoaded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +123,31 @@ impl LibraryFilter {
             LibraryFilter::Playlists => 1,
             LibraryFilter::Liked => 2,
             LibraryFilter::Recent => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayView {
+    Menu,
+    AudioFx,
+    Equalizer,
+    VisualLyrics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EqCategory {
+    Enhance,
+    Genres,
+    Devices,
+}
+
+impl EqCategory {
+    fn index(self) -> usize {
+        match self {
+            EqCategory::Enhance => 0,
+            EqCategory::Genres => 1,
+            EqCategory::Devices => 2,
         }
     }
 }
@@ -258,6 +286,32 @@ pub struct HomeView {
     toast: Option<(String, bool)>,
 
     // Queue drawer, Right-Click Context Menu, Settings/Player Hover & Animation State
+    // Audio FX & Windows-style Tools Tray Popover
+    tray_open: bool,
+    tray_anim_rev: u64,
+    tray_view: TrayView,
+    tray_view_rev: u64,
+    fx_speed: f32,
+    fx_pitch_st: f32,
+    fx_link_speed_pitch: bool,
+    fx_keep_across_tracks: bool,
+    fx_reverb: bool,
+    fx_speed_bounds: Option<Bounds<Pixels>>,
+    fx_pitch_bounds: Option<Bounds<Pixels>>,
+    dragging_speed: bool,
+    dragging_pitch: bool,
+    // 10-Band Studio Equalizer
+    eq_enabled: bool,
+    eq_bands: [f32; 10],
+    eq_preset_name: &'static str,
+    eq_category: EqCategory,
+    eq_band_bounds: [Option<Bounds<Pixels>>; 10],
+    dragging_eq_band: Option<usize>,
+    // Visual Lyrics Studio (Completely separate from Classic Lyrics!)
+    visual_open: bool,
+    visual_lyrics_mode: VisualLyricsMode,
+    pending_visual_mode: Option<VisualLyricsMode>,
+    visual_mode_rev: u64,
     queue_open: bool,
     queue_anim_rev: u64,
     context_menu: Option<TrackContextMenu>,
@@ -455,6 +509,29 @@ impl HomeView {
             ambient_cache: HashMap::new(),
             image_inflight: HashSet::new(),
             toast: None,
+            tray_open: false,
+            tray_anim_rev: 0,
+            tray_view: TrayView::Menu,
+            tray_view_rev: 0,
+            fx_speed: 1.0,
+            fx_pitch_st: 0.0,
+            fx_link_speed_pitch: true,
+            fx_keep_across_tracks: true,
+            fx_reverb: false,
+            fx_speed_bounds: None,
+            fx_pitch_bounds: None,
+            dragging_speed: false,
+            dragging_pitch: false,
+            eq_enabled: false,
+            eq_bands: [0.0; 10],
+            eq_preset_name: "Flat",
+            eq_category: EqCategory::Enhance,
+            eq_band_bounds: [None; 10],
+            dragging_eq_band: None,
+            visual_open: false,
+            visual_lyrics_mode: VisualLyricsMode::Tunnel,
+            pending_visual_mode: None,
+            visual_mode_rev: 0,
             queue_open: false,
             queue_anim_rev: 0,
             context_menu: None,
@@ -483,17 +560,81 @@ impl HomeView {
 
     // ─── Navigation ─────────────────────────────────────────────────────────────
 
+    fn has_syllable_lyrics(&self) -> bool {
+        visual_lyrics::has_syllable_lyrics(self.current_lyrics.as_ref())
+    }
+
+    fn sync_window_chrome_for_lyrics(&self, cx: &mut Context<Self>) {
+        let dark_chrome =
+            self.lyrics_open || (self.visual_open && !self.visual_lyrics_mode.is_light_canvas());
+        self.window_chrome
+            .update(cx, |wc, cx| wc.set_dark(dark_chrome, cx));
+    }
+
     fn set_lyrics_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.visual_open = false;
+            self.pending_visual_mode = None;
+        }
         if self.lyrics_open != open {
             self.lyrics_open = open;
             self.lyrics_anim_rev = self.lyrics_anim_rev.wrapping_add(1);
-            self.window_chrome.update(cx, |wc, cx| wc.set_dark(open, cx));
+            self.sync_window_chrome_for_lyrics(cx);
             cx.notify();
         }
     }
 
+    fn set_visual_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.lyrics_open = false;
+            self.tray_open = false;
+        } else {
+            self.pending_visual_mode = None;
+        }
+        if self.visual_open != open {
+            self.visual_open = open;
+            self.visual_mode_rev = self.visual_mode_rev.wrapping_add(1);
+            self.sync_window_chrome_for_lyrics(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_visual_lyrics_mode(&mut self, mode: VisualLyricsMode, cx: &mut Context<Self>) {
+        let Some(track) = self.current_track.clone() else {
+            self.show_toast("Select a track first", true, cx);
+            return;
+        };
+        if self.current_lyrics.is_none() {
+            // Track was selected/restored but lyrics haven't been loaded yet (e.g. before pressing Play)!
+            self.pending_visual_mode = Some(mode);
+            self.tray_open = false;
+            if !self.lyrics_loading {
+                self.fetch_lyrics_for(&track, cx);
+            }
+            self.show_toast("Loading syllable lyrics...", false, cx);
+            cx.notify();
+            return;
+        }
+        if !self.has_syllable_lyrics() {
+            self.show_toast(
+                "Syllable-synced lyrics required for Visual Lyrics",
+                true,
+                cx,
+            );
+            return;
+        }
+        self.visual_lyrics_mode = mode;
+        self.visual_mode_rev = self.visual_mode_rev.wrapping_add(1);
+        self.lyrics_open = false;
+        self.tray_open = false;
+        self.visual_open = true;
+        self.sync_window_chrome_for_lyrics(cx);
+        cx.notify();
+    }
+
     fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
         self.set_lyrics_open(false, cx);
+        self.set_visual_open(false, cx);
         if self.page == target {
             return;
         }
@@ -504,6 +645,10 @@ impl HomeView {
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.visual_open {
+            self.set_visual_open(false, cx);
+            return;
+        }
         if self.lyrics_open {
             self.set_lyrics_open(false, cx);
             return;
@@ -606,6 +751,7 @@ impl HomeView {
                             url_key,
                             AmbientScene {
                                 base_rgb: amb_data.base_rgb,
+                                accent_rgbs: amb_data.accent_rgbs,
                                 orbs,
                             },
                         );
@@ -828,7 +974,9 @@ impl HomeView {
                         if let Some(url) = &first.cover_url {
                             view.ensure_image_loaded(url, true, cx);
                         }
+                        let first_for_lyrics = first.clone();
                         view.current_track = Some(first);
+                        view.fetch_lyrics_for(&first_for_lyrics, cx);
                         view.queue = if !view.recent_tracks.is_empty() {
                             view.recent_tracks.clone()
                         } else if !view.recommendations.is_empty() {
@@ -838,6 +986,7 @@ impl HomeView {
                         };
                     }
                 }
+                cx.emit(HomeViewEvent::InitialDataLoaded);
                 cx.notify();
             });
         })
@@ -1062,7 +1211,13 @@ impl HomeView {
     fn start_playback_ticker(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             let interval_ms = this
-                .read_with(cx, |view, _| if view.lyrics_open { 8 } else { 16 })
+                .read_with(cx, |view, _| {
+                    if view.lyrics_open || view.visual_open {
+                        8
+                    } else {
+                        16
+                    }
+                })
                 .unwrap_or(16);
             cx.background_executor()
                 .timer(Duration::from_millis(interval_ms))
@@ -1073,7 +1228,7 @@ impl HomeView {
                 let dt_ms = (dt_s as f64) * 1000.0;
                 view.last_tick = now;
 
-                if view.lyrics_open {
+                if view.lyrics_open || view.visual_open {
                     view.anim_time_s += dt_s;
                 }
 
@@ -1119,9 +1274,15 @@ impl HomeView {
                     let stopped_early = expected_dur > 25_000
                         && view.position_ms > 2_000
                         && view.position_ms + 12_000 < expected_dur;
-                    if stopped_early && !view.yt_connected && !view.yt_skip_prompt_dismissed {
-                        view.yt_skip_prompt_open = true;
-                        view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
+                    if stopped_early {
+                        // Evict cached videoId so replaying this track resolves a fresh full stream!
+                        if let Some(cur) = &view.current_track {
+                            view.video_id_cache.remove(&cur.id);
+                        }
+                        if !view.yt_connected && !view.yt_skip_prompt_dismissed {
+                            view.yt_skip_prompt_open = true;
+                            view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
+                        }
                     }
                     if view.repeat {
                         if let Some(cur) = view.current_track.clone() {
@@ -1137,9 +1298,9 @@ impl HomeView {
                     return;
                 }
 
-                let mut needs_redraw = view.lyrics_open;
+                let mut needs_redraw = view.lyrics_open || view.visual_open;
                 if view.is_playing && !view.seeking && view.audio.has_track() {
-                    view.display_pos_ms += dt_ms;
+                    view.display_pos_ms += dt_ms * (view.fx_speed as f64);
                     let hw_ms = view.audio.position_ms() as f64;
                     let diff = hw_ms - view.display_pos_ms;
                     if diff.abs() > 140.0 {
@@ -1676,6 +1837,70 @@ impl HomeView {
         cx.notify();
     }
 
+    /// Plays a searched track immediately and silently fills Up Next with real YouTube Music
+    /// ML similar-style tracks instead of raw search results (e.g. searching "Space Song"
+    /// queues dreamy indie/shoegaze tracks in the same vibe, never 15 remixes of "Space Song").
+    fn play_track_with_similar_queue(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let cached_vid = self
+            .video_id_cache
+            .get(&track.id)
+            .cloned()
+            .or_else(|| track.id.strip_prefix("yt:").map(String::from));
+        self.play_track(track.clone(), Some(vec![track.clone()]), cx);
+        let req_id = self.play_request_id;
+
+        let seed_title_norm = track.title.to_lowercase().trim().to_string();
+        let seed_artist_norm = track
+            .artists
+            .first()
+            .map(|a| a.to_lowercase().trim().to_string())
+            .unwrap_or_default();
+        let track_for_seed = track;
+
+        let task = cx.background_executor().spawn(async move {
+            let seed_vid = match cached_vid {
+                Some(v) => v,
+                None => youtube::find_youtube_video_id(&track_for_seed)?,
+            };
+            youtube::fetch_radio_tracks(&seed_vid, 18)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                // Ignore if user already started another track
+                if view.play_request_id != req_id {
+                    return;
+                }
+                if let Ok(items) = res {
+                    let tracks: Vec<ApiTrack> = items.iter().map(|(_, t)| t.clone()).collect();
+                    view.preload_track_covers(&tracks, cx);
+                    for (vid, t) in items {
+                        view.video_id_cache.insert(t.id.clone(), vid);
+                        let t_title = t.title.to_lowercase().trim().to_string();
+                        let t_artist = t
+                            .artists
+                            .first()
+                            .map(|a| a.to_lowercase().trim().to_string())
+                            .unwrap_or_default();
+                        let is_same_as_seed =
+                            t_title == seed_title_norm && t_artist == seed_artist_norm;
+                        let already_queued = view.queue.iter().any(|q| {
+                            q.id == t.id
+                                || (q.title.eq_ignore_ascii_case(&t.title)
+                                    && q.artists.first() == t.artists.first())
+                        });
+                        if !is_same_as_seed && !already_queued {
+                            view.queue.push(t);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn start_track_radio(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
         let seed_title = track.title.clone();
         let cached_vid = self
@@ -2071,6 +2296,12 @@ impl HomeView {
         if let Some(q) = new_queue {
             self.queue = q;
         }
+        if !self.fx_keep_across_tracks && self.has_active_fx() {
+            self.fx_speed = 1.0;
+            self.fx_pitch_st = 0.0;
+            self.fx_reverb = false;
+            self.sync_audio_fx();
+        }
         if let Some(url) = &track.cover_url {
             self.ensure_image_loaded(url, true, cx);
         }
@@ -2148,11 +2379,20 @@ impl HomeView {
                 view.audio_loading = false;
                 match res {
                     Ok((vid, stream_dur_ms, is_partial, bytes)) => {
-                        if is_partial && !view.yt_connected && !view.yt_skip_prompt_dismissed {
-                            view.yt_skip_prompt_open = true;
-                            view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
+                        if is_partial {
+                            if !view.yt_connected && !view.yt_skip_prompt_dismissed {
+                                view.yt_skip_prompt_open = true;
+                                view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
+                            } else {
+                                view.show_toast(
+                                    "Stream was throttled by YouTube (partial audio).",
+                                    true,
+                                    cx,
+                                );
+                            }
+                        } else if !vid.is_empty() {
+                            view.video_id_cache.insert(track_id.clone(), vid);
                         }
-                        view.video_id_cache.insert(track_id.clone(), vid);
                         if let Some(cur) = &mut view.current_track {
                             if cur.duration_ms == 0 && stream_dur_ms > 0 {
                                 cur.duration_ms = stream_dur_ms;
@@ -2193,6 +2433,39 @@ impl HomeView {
         .detach();
     }
 
+    /// Detects NetEase/QQ Music/metadata credit lines prepended to synced lyrics
+    /// (e.g. "作词 : ...", "作曲 : ...", "制作人 : ...", "Producer: ...").
+    fn is_lyrics_credit_line(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        // Check for colon (ASCII ':' or full-width '：') near the start of the line
+        let colon_pos = trimmed.find(':').or_else(|| trimmed.find('：'));
+        let Some(pos) = colon_pos else {
+            return false;
+        };
+        let label = trimmed[..pos].trim();
+        let label_lower = label.to_lowercase();
+        const CJK_LABELS: &[&str] = &[
+            "作词", "作詞", "作曲", "编曲", "編曲", "制作人", "製作人", "监制", "監製",
+            "混音", "母带", "母帶", "录音", "錄音", "和声", "和聲", "演唱", "歌手",
+            "词", "詞", "曲", "词曲", "詞曲", "原唱", "出品", "发行", "發行",
+            "统筹", "統籌", "企划", "企劃", "吉他", "贝斯", "貝斯", "鼓", "键盘", "鍵盤",
+            "弦乐", "弦樂", "配唱", "人声", "人聲", "词/曲", "作词/作曲",
+        ];
+        if CJK_LABELS.iter().any(|&k| label == k) {
+            return true;
+        }
+        const EN_LABELS: &[&str] = &[
+            "op", "sp", "lyricist", "lyrics", "lyrics by", "composer", "composed by",
+            "producer", "produced by", "written by", "writer", "arranged by", "arranger",
+            "mixed by", "mixing", "mastered by", "mastering", "vocals by", "songwriter",
+            "executive producer", "recording", "recorded by",
+        ];
+        EN_LABELS.iter().any(|&k| label_lower == k)
+    }
+
     fn fetch_lyrics_for(&mut self, track: &ApiTrack, cx: &mut Context<Self>) {
         self.lyrics_loading = true;
         self.lyrics_error = None;
@@ -2220,6 +2493,23 @@ impl HomeView {
                     Ok((tid, mut lyrics)) => {
                         if view.current_track.as_ref().map(|t| t.id.as_str()) == Some(tid.as_str())
                         {
+                            // Strip NetEase / QQ Music / metadata credit lines ("作词 : ...", "作曲 : ...", "制作人 : ...")
+                            lyrics
+                                .synced_lines
+                                .retain(|l| l.is_instrumental || !Self::is_lyrics_credit_line(&l.text));
+                            if let Some(plain) = &lyrics.plain_text {
+                                let cleaned: String = plain
+                                    .lines()
+                                    .filter(|line| !Self::is_lyrics_credit_line(line))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                lyrics.plain_text = if cleaned.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(cleaned)
+                                };
+                            }
+
                             // Detect unsynced / bogus-zero-timestamp synced_lines (e.g. every line has startMs == 0):
                             // Without this check, `rposition(effective_ms >= start_ms)` snaps to the VERY LAST line at 00:01!
                             let non_zero_count =
@@ -2270,9 +2560,32 @@ impl HomeView {
                             view.lyrics_line_focus.clear();
                             view.lyrics_wave_line = None;
                             view.lyrics_wave_pos = -3.4;
+                            if let Some(pending) = view.pending_visual_mode.take() {
+                                if view.has_syllable_lyrics() {
+                                    view.visual_lyrics_mode = pending;
+                                    view.visual_mode_rev = view.visual_mode_rev.wrapping_add(1);
+                                    view.lyrics_open = false;
+                                    view.visual_open = true;
+                                } else {
+                                    view.show_toast(
+                                        "Syllable-synced lyrics required for Visual Lyrics",
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            } else if view.visual_open && !view.has_syllable_lyrics() {
+                                // Track changed to one without syllable sync -> close Visual Stage cleanly
+                                view.visual_open = false;
+                            }
+                            view.sync_window_chrome_for_lyrics(cx);
                         }
                     }
-                    Err(e) => view.lyrics_error = Some(e),
+                    Err(e) => {
+                        if view.pending_visual_mode.take().is_some() {
+                            view.show_toast("Lyrics unavailable for this track", true, cx);
+                        }
+                        view.lyrics_error = Some(e);
+                    }
                 }
                 cx.notify();
             });
@@ -2429,6 +2742,170 @@ impl HomeView {
         }
         self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
         cx.notify();
+    }
+
+    // ─── Audio FX (Speed, Pitch, Vinyl Link, Stereo Reverb) & Tools Tray ────────
+
+    fn has_active_fx(&self) -> bool {
+        (self.fx_speed - 1.0).abs() > 0.005
+            || self.fx_pitch_st.abs() > 0.05
+            || self.fx_reverb
+            || self.eq_enabled
+            || self.visual_open
+    }
+
+    fn has_active_speed_fx(&self) -> bool {
+        (self.fx_speed - 1.0).abs() > 0.005 || self.fx_pitch_st.abs() > 0.05 || self.fx_reverb
+    }
+
+    fn sync_eq(&self) {
+        self.audio.set_eq(self.eq_enabled, self.eq_bands);
+    }
+
+    fn apply_eq_preset(&mut self, name: &'static str, bands: [f32; 10], cx: &mut Context<Self>) {
+        self.eq_preset_name = name;
+        self.eq_bands = bands;
+        self.eq_enabled = name != "Flat" || bands.iter().any(|b| b.abs() > 0.05);
+        self.sync_eq();
+        cx.notify();
+    }
+
+    fn set_eq_band(&mut self, idx: usize, db: f32, cx: &mut Context<Self>) {
+        if idx >= 10 {
+            return;
+        }
+        let snapped = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        self.eq_bands[idx] = snapped;
+        self.eq_enabled = true;
+        self.eq_preset_name = "Custom";
+        self.sync_eq();
+        cx.notify();
+    }
+
+    fn eq_band_from_mouse_y(&mut self, idx: usize, mouse_y: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.eq_band_bounds[idx] else {
+            return;
+        };
+        let y: f32 = mouse_y.into();
+        let top: f32 = bounds.origin.y.into();
+        let height: f32 = bounds.size.height.into();
+        if height <= 1.0 {
+            return;
+        }
+        let ratio = (1.0 - (y - top) / height).clamp(0.0, 1.0);
+        let db = -12.0 + ratio * 24.0;
+        self.set_eq_band(idx, db, cx);
+    }
+
+    fn reset_eq(&mut self, cx: &mut Context<Self>) {
+        self.eq_bands = [0.0; 10];
+        self.eq_preset_name = "Flat";
+        self.eq_enabled = false;
+        self.sync_eq();
+        cx.notify();
+    }
+
+    fn sync_audio_fx(&self) {
+        self.audio.set_fx(
+            self.fx_speed,
+            self.fx_pitch_st,
+            self.fx_link_speed_pitch,
+            self.fx_reverb,
+        );
+    }
+
+    fn set_fx_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let clamped = (speed.clamp(0.50, 2.00) * 100.0).round() / 100.0;
+        self.fx_speed = clamped;
+        if self.fx_link_speed_pitch {
+            let st = (12.0 * clamped.log2()).clamp(-12.0, 12.0);
+            self.fx_pitch_st = (st * 10.0).round() / 10.0;
+        }
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    fn set_fx_pitch(&mut self, st: f32, cx: &mut Context<Self>) {
+        let clamped = (st.clamp(-12.0, 12.0) * 10.0).round() / 10.0;
+        self.fx_pitch_st = clamped;
+        if self.fx_link_speed_pitch {
+            let spd = 2.0f32.powf(clamped / 12.0).clamp(0.50, 2.00);
+            self.fx_speed = (spd * 100.0).round() / 100.0;
+        }
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    fn toggle_fx_link(&mut self, cx: &mut Context<Self>) {
+        self.fx_link_speed_pitch = !self.fx_link_speed_pitch;
+        if self.fx_link_speed_pitch {
+            let st = (12.0 * self.fx_speed.log2()).clamp(-12.0, 12.0);
+            self.fx_pitch_st = (st * 10.0).round() / 10.0;
+        }
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    fn reset_fx(&mut self, cx: &mut Context<Self>) {
+        self.fx_speed = 1.0;
+        self.fx_pitch_st = 0.0;
+        self.fx_reverb = false;
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    fn toggle_tray(&mut self, cx: &mut Context<Self>) {
+        self.tray_open = !self.tray_open;
+        if self.tray_open {
+            self.tray_view = TrayView::Menu;
+            self.tray_anim_rev = self.tray_anim_rev.wrapping_add(1);
+            self.tray_view_rev = self.tray_view_rev.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    fn set_tray_view(&mut self, view: TrayView, cx: &mut Context<Self>) {
+        if self.tray_view != view {
+            self.tray_view = view;
+            self.tray_view_rev = self.tray_view_rev.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn apply_fx_vibe(&mut self, speed: f32, reverb: bool, cx: &mut Context<Self>) {
+        self.fx_link_speed_pitch = true;
+        self.fx_reverb = reverb;
+        self.set_fx_speed(speed, cx);
+    }
+
+    fn speed_from_mouse_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.fx_speed_bounds else {
+            return;
+        };
+        let x: f32 = mouse_x.into();
+        let left: f32 = bounds.origin.x.into();
+        let width: f32 = bounds.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let ratio = ((x - left) / width).clamp(0.0, 1.0);
+        let speed = 0.50 + ratio * 1.00;
+        self.set_fx_speed(speed, cx);
+    }
+
+    fn pitch_from_mouse_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.fx_pitch_bounds else {
+            return;
+        };
+        let x: f32 = mouse_x.into();
+        let left: f32 = bounds.origin.x.into();
+        let width: f32 = bounds.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let ratio = ((x - left) / width).clamp(0.0, 1.0);
+        let st = -12.0 + ratio * 24.0;
+        self.set_fx_pitch(st, cx);
     }
 
     // ─── Shared UI Primitives (ObjectFit::Cover Squares, Zero Wrapping, Domed Squircles) ─
@@ -3195,7 +3672,11 @@ impl HomeView {
             )
             .on_click(cx.listener(move |this, _ev, _win, cx| {
                 this.close_context_menu(cx);
-                this.play_track(track_play.clone(), Some(queue.clone()), cx);
+                if queue.is_empty() {
+                    this.play_track_with_similar_queue(track_play.clone(), cx);
+                } else {
+                    this.play_track(track_play.clone(), Some(queue.clone()), cx);
+                }
             }))
             // Index or Playing Icon
             .child(
@@ -3383,7 +3864,11 @@ impl HomeView {
             )
             .on_click(cx.listener(move |this, _ev, _win, cx| {
                 this.close_context_menu(cx);
-                this.play_track(track_play.clone(), Some(queue.clone()), cx);
+                if queue.is_empty() {
+                    this.play_track_with_similar_queue(track_play.clone(), cx);
+                } else {
+                    this.play_track(track_play.clone(), Some(queue.clone()), cx);
+                }
             }))
             .child(self.render_cover(cover_url.as_deref(), 46.0, 10.0))
             .child(
@@ -3563,12 +4048,13 @@ impl HomeView {
                     .border_1()
                     .border_color(color(BORDER_SUBTLE))
                     .shadow(vec![make_shadow(0x111114, 0.05, 8.0, 26.0)])
-                    // Soft textured grain editorial background
+                    // Soft textured grain editorial background (with matching 24px radius)
                     .child(
                         img("images/playlist-empty.jpg")
                             .absolute()
                             .inset_0()
                             .size_full()
+                            .rounded(px(24.0))
                             .object_fit(ObjectFit::Cover),
                     )
                     // Clean white studio veil so dark display typography pops sharply
@@ -3576,6 +4062,7 @@ impl HomeView {
                         div()
                             .absolute()
                             .inset_0()
+                            .rounded(px(24.0))
                             .bg(linear_gradient(
                                 105.0,
                                 linear_color_stop(color_alpha(0xFFFFFFF0), 0.0),
@@ -4959,15 +5446,23 @@ impl HomeView {
                                                                             },
                                                                         ),
                                                                     )
-                                                                    .on_click(cx.listener(
+                                                                    .on_click(cx.listener({
+                                                                        let is_genre = self.active_genre.is_some();
                                                                         move |this, _ev, _win, cx| {
-                                                                            this.play_track(
-                                                                                top_play.clone(),
-                                                                                Some(top_q.clone()),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
+                                                                            if is_genre {
+                                                                                this.play_track(
+                                                                                    top_play.clone(),
+                                                                                    Some(top_q.clone()),
+                                                                                    cx,
+                                                                                );
+                                                                            } else {
+                                                                                this.play_track_with_similar_queue(
+                                                                                    top_play.clone(),
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }))
                                                                     .child(
                                                                         div()
                                                                             .rounded(px(16.0))
@@ -5036,13 +5531,21 @@ impl HomeView {
                                                                                 .on_click(cx.listener({
                                                                                     let t = top.clone();
                                                                                     let q = results_queue.clone();
+                                                                                    let is_genre = self.active_genre.is_some();
                                                                                     move |this, _ev, _win, cx| {
                                                                                         cx.stop_propagation();
-                                                                                        this.play_track(
-                                                                                            t.clone(),
-                                                                                            Some(q.clone()),
-                                                                                            cx,
-                                                                                        );
+                                                                                        if is_genre {
+                                                                                            this.play_track(
+                                                                                                t.clone(),
+                                                                                                Some(q.clone()),
+                                                                                                cx,
+                                                                                            );
+                                                                                        } else {
+                                                                                            this.play_track_with_similar_queue(
+                                                                                                t.clone(),
+                                                                                                cx,
+                                                                                            );
+                                                                                        }
                                                                                     }
                                                                                 })),
                                                                             )
@@ -5130,7 +5633,11 @@ impl HomeView {
                                                                                     "search-top",
                                                                                     i,
                                                                                     t.clone(),
-                                                                                    results_queue.clone(),
+                                                                                    if self.active_genre.is_some() {
+                                                                                        results_queue.clone()
+                                                                                    } else {
+                                                                                        Vec::new()
+                                                                                    },
                                                                                     cx,
                                                                                 )
                                                                             }),
@@ -5354,7 +5861,11 @@ impl HomeView {
                                                                         "search",
                                                                         i + 4,
                                                                         t.clone(),
-                                                                        results_queue.clone(),
+                                                                        if self.active_genre.is_some() {
+                                                                            results_queue.clone()
+                                                                        } else {
+                                                                            Vec::new()
+                                                                        },
                                                                         None,
                                                                         cx,
                                                                     )
@@ -5386,7 +5897,11 @@ impl HomeView {
                                                         "search-songs",
                                                         i,
                                                         t.clone(),
-                                                        results_queue.clone(),
+                                                        if self.active_genre.is_some() {
+                                                            results_queue.clone()
+                                                        } else {
+                                                            Vec::new()
+                                                        },
                                                         None,
                                                         cx,
                                                     )
@@ -8813,6 +9328,275 @@ impl HomeView {
 
     // ─── Dynamic Ambient Live Lyrics View (GPU-Blurred Cover + Spring Line Scroll!) ─
 
+    /// Dedicated Fullscreen Visual Lyrics Stage (completely separate from Classic Lyrics!)
+    fn render_visual_lyrics_stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(track) = self.current_track.clone() else {
+            return div().size_full().bg(color(0x030305)).into_any_element();
+        };
+        let Some(lyrics_ref) = self.current_lyrics.as_ref() else {
+            return div().size_full().bg(color(0x030305)).into_any_element();
+        };
+        let mode = self.visual_lyrics_mode;
+        let light = mode.is_light_canvas();
+        let effective_ms = (self.display_pos_ms as i64 - lyrics_ref.offset_ms).max(0) as f64;
+        let ambient_scene = track
+            .cover_url
+            .as_deref()
+            .and_then(|u| self.ambient_cache.get(u))
+            .cloned();
+        let base_rgb = ambient_scene
+            .as_ref()
+            .map(|s| s.base_rgb)
+            .unwrap_or(0x101016);
+        let accent_rgbs: Vec<u32> = ambient_scene
+            .as_ref()
+            .map(|s| s.accent_rgbs.clone())
+            .unwrap_or_default();
+        let orbs: Vec<Arc<Image>> = ambient_scene.map(|s| s.orbs).unwrap_or_default();
+        let vw = self.viewport_w.max(980.0);
+        let vh = self.viewport_h.max(660.0);
+        let mode_rev = self.visual_mode_rev;
+
+        let hud_bg = if light {
+            color_alpha(0xFFFFFFDC)
+        } else {
+            color_alpha(0x14151CCC)
+        };
+        let hud_border = if light {
+            color_alpha(0x11121818)
+        } else {
+            color_alpha(0xFFFFFF1E)
+        };
+        let hud_text = if light {
+            color(TEXT_PRIMARY)
+        } else {
+            color(TEXT_ON_BRAND)
+        };
+        let hud_muted = if light {
+            color(TEXT_SECONDARY)
+        } else {
+            color_alpha(0xFFFFFF99)
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            // Layer 1: Full-Viewport 120fps Kinetic Visual Lyrics Canvas
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(visual_lyrics::render_visual_canvas(
+                        mode,
+                        &track,
+                        lyrics_ref,
+                        effective_ms,
+                        self.anim_time_s,
+                        vw,
+                        vh,
+                        base_rgb,
+                        &accent_rgbs,
+                        &orbs,
+                    ))
+                    .with_animation(
+                        ElementId::Name(format!("vis-mode-{mode_rev}").into()),
+                        Animation::new(Duration::from_millis(220)),
+                        |el, delta| {
+                            let ease = 1.0 - (1.0 - delta).powi(3);
+                            el.opacity(ease)
+                        },
+                    ),
+            )
+            // Layer 2: Minimal Adaptive Top Bar (Back + Draggable Region + Window Controls)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(52.0))
+                    .pl(px(16.0))
+                    .pr(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("vis-back-pill")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(if light {
+                                color_alpha(0x11121810)
+                            } else {
+                                color_alpha(0xFFFFFF18)
+                            })
+                            .hover(move |s| {
+                                s.bg(if light {
+                                    color_alpha(0x1112181E)
+                                } else {
+                                    color_alpha(0xFFFFFF2A)
+                                })
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.set_visual_open(false, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/chevron-down.svg")
+                                    .size(px(14.0))
+                                    .text_color(hud_text),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(hud_text)
+                                    .child("Back"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(self.window_chrome.clone()),
+            )
+            // Layer 3: Minimal Floating Bottom HUD (Mini Track + Play/Pause + Tunnel / Book Switcher ONLY)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(20.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .h(px(46.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(hud_bg)
+                            .border_1()
+                            .border_color(hud_border)
+                            .shadow(vec![make_shadow(0x0A0B10, 0.22, 8.0, 24.0)])
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(self.render_cover(track.cover_url.as_deref(), 28.0, 8.0))
+                                    .child(
+                                        div()
+                                            .max_w(px(140.0))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(hud_text)
+                                            .child(track.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("vis-hud-play")
+                                            .size(px(28.0))
+                                            .rounded_full()
+                                            .bg(color(BRAND_PRIMARY))
+                                            .hover(|s| s.bg(color(BRAND_HOVER)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                this.toggle_play_pause(cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(if self.is_playing {
+                                                        "icons/pause.svg"
+                                                    } else {
+                                                        "icons/play.svg"
+                                                    })
+                                                    .size(px(12.0))
+                                                    .text_color(color(TEXT_ON_BRAND)),
+                                            ),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h(px(20.0)).bg(hud_border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .children(VisualLyricsMode::ALL.into_iter().map(|m| {
+                                        let active = self.visual_lyrics_mode == m;
+                                        let lbl = m.label();
+                                        div()
+                                            .id(ElementId::Name(format!("vis-hud-m-{lbl}").into()))
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                color(BRAND_PRIMARY)
+                                            } else {
+                                                color_alpha(0x00000000)
+                                            })
+                                            .hover(move |s| {
+                                                if active {
+                                                    s
+                                                } else {
+                                                    s.bg(if light {
+                                                        color_alpha(0x11121810)
+                                                    } else {
+                                                        color_alpha(0xFFFFFF18)
+                                                    })
+                                                }
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                this.open_visual_lyrics_mode(m, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if active {
+                                                        gpui::FontWeight::BOLD
+                                                    } else {
+                                                        gpui::FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if active {
+                                                        color(TEXT_ON_BRAND)
+                                                    } else {
+                                                        hud_muted
+                                                    })
+                                                    .child(lbl),
+                                            )
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_lyrics_theater(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(track) = self.current_track.clone() else {
             return div()
@@ -10148,6 +10932,9 @@ impl HomeView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     // Mini Track Header inside Menu
                     .child(
                         div()
@@ -10813,6 +11600,60 @@ impl HomeView {
                             .items_center()
                             .justify_end()
                             .gap(px(4.0))
+                            // Windows-Tray Style Up-Arrow next to Lyrics Mic (Audio FX & Future Studio Tools!)
+                            .child({
+                                let fx_on = self.has_active_fx();
+                                let open = self.tray_open;
+                                div()
+                                    .id("player-tray-toggle")
+                                    .relative()
+                                    .size(px(30.0))
+                                    .rounded(px(9.0))
+                                    .bg(if open {
+                                        color(BRAND_TINT)
+                                    } else {
+                                        color_alpha(0x00000000)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if open {
+                                            color(BRAND_TINT)
+                                        } else {
+                                            color(0xEAEAF2)
+                                        })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.toggle_tray(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(if open {
+                                                "icons/chevron-down.svg"
+                                            } else {
+                                                "icons/chevron-up.svg"
+                                            })
+                                            .size(px(14.0))
+                                            .text_color(if open || fx_on {
+                                                color(BRAND_PRIMARY)
+                                            } else {
+                                                color(TEXT_SECONDARY)
+                                            }),
+                                    )
+                                    .when(fx_on, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(4.0))
+                                                .right(px(4.0))
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(color(BRAND_PRIMARY)),
+                                        )
+                                    })
+                            })
                             .child(
                                 div()
                                     .id("player-lyrics-toggle")
@@ -10994,6 +11835,2200 @@ impl HomeView {
                     ),
             )
     }
+    // ─── Windows-Style Floating Studio Tools Tray (Speed, Pitch, Reverb & Future Tools) ──
+
+    fn render_tools_tray_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rev = self.tray_anim_rev;
+        let view_rev = self.tray_view_rev;
+        let has_fx = self.has_active_speed_fx();
+        let eq_on = self.eq_enabled;
+        let eq_non_flat = self.eq_bands.iter().any(|b| b.abs() > 0.05);
+        let tray_w = match self.tray_view {
+            TrayView::Menu => 284.0,
+            TrayView::AudioFx => 356.0,
+            TrayView::Equalizer => 436.0,
+            TrayView::VisualLyrics => 376.0,
+        };
+
+        let speed_ratio = ((self.fx_speed - 0.50) / 1.00).clamp(0.0, 1.0);
+        let pitch_ratio = ((self.fx_pitch_st + 12.0) / 24.0).clamp(0.0, 1.0);
+        let presets: [f32; 6] = [0.8, 0.9, 1.0, 1.15, 1.25, 1.35];
+        let matched_preset = presets
+            .iter()
+            .position(|&p| (self.fx_speed - p).abs() < 0.015);
+
+        let render_spring_switch = |id: &'static str, knob_id: &'static str, on: bool| {
+            div()
+                .id(id)
+                .w(px(42.0))
+                .h(px(24.0))
+                .p(px(2.0))
+                .rounded_full()
+                .bg(if on {
+                    color(BRAND_PRIMARY)
+                } else {
+                    color(0xD2D4E0)
+                })
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .size(px(20.0))
+                        .rounded_full()
+                        .bg(color(BG_WHITE))
+                        .shadow(vec![make_shadow(0x111114, 0.18, 1.0, 4.0)])
+                        .with_spring(
+                            knob_id,
+                            SpringAnimation::new(SpringConfig::new(460.0, 28.0, 1.0)).to(if on {
+                                18.0
+                            } else {
+                                0.0
+                            }),
+                            |el, x| el.ml(px(x)),
+                        ),
+                )
+        };
+
+        let fx_summary = if !has_fx {
+            "Off".to_string()
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if (self.fx_speed - 1.0).abs() > 0.005 {
+                parts.push(format!("{:.2}×", self.fx_speed));
+            }
+            if !self.fx_link_speed_pitch && self.fx_pitch_st.abs() > 0.05 {
+                parts.push(format!("{:+.1}st", self.fx_pitch_st));
+            }
+            if self.fx_reverb {
+                parts.push("Reverb".to_string());
+            }
+            parts.join(" • ")
+        };
+
+        let speed_label = format!("{:.2}×", self.fx_speed);
+        let pitch_label = if self.fx_pitch_st > 0.05 {
+            format!("+{:.1} st", self.fx_pitch_st)
+        } else if self.fx_pitch_st < -0.05 {
+            format!("{:.1} st", self.fx_pitch_st)
+        } else {
+            "0.0 st".to_string()
+        };
+
+        let vibes: [(&str, f32, bool); 4] = [
+            ("Normal", 1.0, false),
+            ("Slowed", 0.82, true),
+            ("Nightcore", 1.25, false),
+            ("Chopped", 0.74, true),
+        ];
+
+        div()
+            .id("tools-tray-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _ev, _win, cx| {
+                cx.stop_propagation();
+                this.tray_open = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("tools-tray-card")
+                    .absolute()
+                    .bottom(px(94.0))
+                    .right(px(24.0))
+                    .w(px(tray_w))
+                    .p(px(14.0))
+                    .rounded(px(22.0))
+                    // Distinct cool studio-alabaster shell + crisp border + deep elevation shadow
+                    // so it pops unmistakably off the pure-white app canvas!
+                    .bg(color(0xF1F2F7))
+                    .border_1()
+                    .border_color(color(0xD4D6E2))
+                    .shadow(vec![
+                        make_shadow(0x111114, 0.22, 16.0, 42.0),
+                        make_shadow(0x111114, 0.08, 3.0, 10.0),
+                    ])
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(match self.tray_view {
+                                TrayView::Menu => {
+                                    // ── View 1: Compact, Extensible Windows-Style Studio Tools Menu ──
+                                    let eq_badge = if eq_on {
+                                        self.eq_preset_name.to_string()
+                                    } else {
+                                        "Off".to_string()
+                                    };
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .px(px(4.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_DISPLAY)
+                                                        .text_size(px(14.0))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Studio Tools"),
+                                                ),
+                                        )
+                                        // Compact Tile 1: Audio FX (Speed, Pitch & Reverb)
+                                        .child(
+                                            div()
+                                                .id("tray-menu-audio-fx")
+                                                .w_full()
+                                                .h(px(46.0))
+                                                .px(px(10.0))
+                                                .rounded(px(13.0))
+                                                .bg(color(BG_WHITE))
+                                                .border_1()
+                                                .border_color(if has_fx {
+                                                    color(BRAND_PEACH)
+                                                } else {
+                                                    color(0xE2E4EE)
+                                                })
+                                                .shadow(vec![make_shadow(0x111114, 0.04, 1.5, 5.0)])
+                                                .hover(|s| {
+                                                    s.bg(color(0xFDFDFD))
+                                                        .border_color(color(BRAND_PRIMARY))
+                                                })
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                    this.set_tray_view(TrayView::AudioFx, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(30.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(9.0))
+                                                        .bg(if has_fx {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(BRAND_TINT)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/sparkles.svg")
+                                                                .size(px(15.0))
+                                                                .text_color(if has_fx {
+                                                                    color(TEXT_ON_BRAND)
+                                                                } else {
+                                                                    color(BRAND_PRIMARY)
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Audio FX"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .px(px(7.0))
+                                                                .py(px(2.0))
+                                                                .rounded_full()
+                                                                .bg(if has_fx {
+                                                                    color(BRAND_TINT)
+                                                                } else {
+                                                                    color(BG_SUBTLE)
+                                                                })
+                                                                .text_size(px(10.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(if has_fx {
+                                                                    color(BRAND_PRIMARY)
+                                                                } else {
+                                                                    color(TEXT_MUTED)
+                                                                })
+                                                                .child(fx_summary),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-right.svg")
+                                                                .size(px(12.0))
+                                                                .text_color(color(TEXT_MUTED)),
+                                                        ),
+                                                ),
+                                        )
+                                        // Compact Tile 2: 10-Band Studio Equalizer
+                                        .child(
+                                            div()
+                                                .id("tray-menu-equalizer")
+                                                .w_full()
+                                                .h(px(46.0))
+                                                .px(px(10.0))
+                                                .rounded(px(13.0))
+                                                .bg(color(BG_WHITE))
+                                                .border_1()
+                                                .border_color(if eq_on {
+                                                    color(BRAND_PEACH)
+                                                } else {
+                                                    color(0xE2E4EE)
+                                                })
+                                                .shadow(vec![make_shadow(0x111114, 0.04, 1.5, 5.0)])
+                                                .hover(|s| {
+                                                    s.bg(color(0xFDFDFD))
+                                                        .border_color(color(BRAND_PRIMARY))
+                                                })
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                    this.set_tray_view(TrayView::Equalizer, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(30.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(9.0))
+                                                        .bg(if eq_on {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(BRAND_TINT)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/sliders.svg")
+                                                                .size(px(15.0))
+                                                                .text_color(if eq_on {
+                                                                    color(TEXT_ON_BRAND)
+                                                                } else {
+                                                                    color(BRAND_PRIMARY)
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Equalizer"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .px(px(7.0))
+                                                                .py(px(2.0))
+                                                                .rounded_full()
+                                                                .bg(if eq_on {
+                                                                    color(BRAND_TINT)
+                                                                } else {
+                                                                    color(BG_SUBTLE)
+                                                                })
+                                                                .text_size(px(10.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(if eq_on {
+                                                                    color(BRAND_PRIMARY)
+                                                                } else {
+                                                                    color(TEXT_MUTED)
+                                                                })
+                                                                .child(eq_badge),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-right.svg")
+                                                                .size(px(12.0))
+                                                                .text_color(color(TEXT_MUTED)),
+                                                        ),
+                                                ),
+                                        )
+                                        // Compact Tile 3: Visual Lyrics Studio (Syllable-Synced Kinetic Modes)
+                                        .child({
+                                            let vis_on = self.visual_open;
+                                            let vis_badge = if vis_on {
+                                                self.visual_lyrics_mode.label().to_string()
+                                            } else {
+                                                "2 Modes".to_string()
+                                            };
+                                            div()
+                                                .id("tray-menu-visual-lyrics")
+                                                .w_full()
+                                                .h(px(46.0))
+                                                .px(px(10.0))
+                                                .rounded(px(13.0))
+                                                .bg(color(BG_WHITE))
+                                                .border_1()
+                                                .border_color(if vis_on {
+                                                    color(BRAND_PEACH)
+                                                } else {
+                                                    color(0xE2E4EE)
+                                                })
+                                                .shadow(vec![make_shadow(0x111114, 0.04, 1.5, 5.0)])
+                                                .hover(|s| {
+                                                    s.bg(color(0xFDFDFD))
+                                                        .border_color(color(BRAND_PRIMARY))
+                                                })
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                    this.set_tray_view(TrayView::VisualLyrics, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(30.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(9.0))
+                                                        .bg(if vis_on {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(BRAND_TINT)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/lyrics.svg")
+                                                                .size(px(15.0))
+                                                                .text_color(if vis_on {
+                                                                    color(TEXT_ON_BRAND)
+                                                                } else {
+                                                                    color(BRAND_PRIMARY)
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Visual Lyrics"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .px(px(7.0))
+                                                                .py(px(2.0))
+                                                                .rounded_full()
+                                                                .bg(if vis_on {
+                                                                    color(BRAND_TINT)
+                                                                } else {
+                                                                    color(BG_SUBTLE)
+                                                                })
+                                                                .text_size(px(10.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(if vis_on {
+                                                                    color(BRAND_PRIMARY)
+                                                                } else {
+                                                                    color(TEXT_MUTED)
+                                                                })
+                                                                .child(vis_badge),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-right.svg")
+                                                                .size(px(12.0))
+                                                                .text_color(color(TEXT_MUTED)),
+                                                        ),
+                                                )
+                                        })
+                                        .into_any_element()
+                                }
+                                TrayView::AudioFx => {
+                                // ── View 2: Original Loom Audio FX Studio (Fully Spring-Animated!) ──
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(11.0))
+                                    // Header with Back to Studio Tools Menu + Reset
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(2.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .id("tray-back-to-menu")
+                                                            .size(px(28.0))
+                                                            .rounded(px(9.0))
+                                                            .bg(color(BG_WHITE))
+                                                            .border_1()
+                                                            .border_color(color(0xE0E2EC))
+                                                            .hover(|s| s.bg(color(BG_SUBTLE)))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _win, cx| {
+                                                                    this.set_tray_view(
+                                                                        TrayView::Menu,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                svg()
+                                                                    .path("icons/chevron-left.svg")
+                                                                    .size(px(13.0))
+                                                                    .text_color(color(TEXT_PRIMARY)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_DISPLAY)
+                                                            .text_size(px(15.0))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .child("Audio FX"),
+                                                    ),
+                                            )
+                                            .when(has_fx, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("tray-fx-reset")
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(color(BRAND_TINT))
+                                                        .border_1()
+                                                        .border_color(color(BRAND_PEACH))
+                                                        .hover(|s| s.bg(color(0xFDE0D2)))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(BRAND_PRIMARY))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _win, cx| {
+                                                                this.reset_fx(cx);
+                                                            },
+                                                        ))
+                                                        .child("Reset"),
+                                                )
+                                            }),
+                                    )
+                                    // 1. One-Click Musical Vibe Chips (Original Loom Concept)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(6.0))
+                                            .children(vibes.into_iter().enumerate().map(
+                                                |(i, (name, spd, rev_on))| {
+                                                    let active = (self.fx_speed - spd).abs() < 0.02
+                                                        && self.fx_reverb == rev_on
+                                                        && self.fx_link_speed_pitch;
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("fx-vibe-{i}").into(),
+                                                        ))
+                                                        .flex_1()
+                                                        .h(px(30.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(if active {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(BG_WHITE)
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(0xE2E4EE)
+                                                        })
+                                                        .hover(move |s| {
+                                                            if active {
+                                                                s
+                                                            } else {
+                                                                s.border_color(color(BRAND_PEACH))
+                                                                    .bg(color(BRAND_TINT))
+                                                            }
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _win, cx| {
+                                                                this.apply_fx_vibe(spd, rev_on, cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(if active {
+                                                                    color(TEXT_ON_BRAND)
+                                                                } else {
+                                                                    color(TEXT_PRIMARY)
+                                                                })
+                                                                .child(name),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                    // 2. Tempo Studio Card (Spring-Animated Slider + Quick Multipliers)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p(px(13.0))
+                                            .rounded(px(16.0))
+                                            .bg(color(BG_WHITE))
+                                            .border_1()
+                                            .border_color(color(0xE2E4EE))
+                                            .shadow(vec![make_shadow(0x111114, 0.04, 2.0, 6.0)])
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_baseline()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_MUTED))
+                                                                    .child("TEMPO"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("fx-speed-readout")
+                                                                    .font_family(FONT_DISPLAY)
+                                                                    .text_size(px(18.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .hover(|s| {
+                                                                        s.text_color(color(
+                                                                            BRAND_PRIMARY,
+                                                                        ))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.set_fx_speed(
+                                                                                1.0, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(speed_label),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                div()
+                                                                    .id("fx-speed-minus")
+                                                                    .w(px(28.0))
+                                                                    .h(px(26.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BG_SUBTLE))
+                                                                    .hover(|s| s.bg(color(BG_HOVER)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(14.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.set_fx_speed(
+                                                                                this.fx_speed
+                                                                                    - 0.05,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("−"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("fx-speed-plus")
+                                                                    .w(px(28.0))
+                                                                    .h(px(26.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BG_SUBTLE))
+                                                                    .hover(|s| s.bg(color(BG_HOVER)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(14.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.set_fx_speed(
+                                                                                this.fx_speed
+                                                                                    + 0.05,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("+"),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Spring-Animated Continuous Tempo Slider
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .on_children_prepainted({
+                                                        let entity = cx.entity().clone();
+                                                        move |bounds_list, _win, cx| {
+                                                            if let Some(b) =
+                                                                bounds_list.first().copied()
+                                                            {
+                                                                entity.update(cx, |this, _| {
+                                                                    this.fx_speed_bounds = Some(b);
+                                                                });
+                                                            }
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("fx-speed-ruler")
+                                                            .w_full()
+                                                            .h(px(22.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    |this,
+                                                                     ev: &MouseDownEvent,
+                                                                     _win,
+                                                                     cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.dragging_speed = true;
+                                                                        this.speed_from_mouse_x(
+                                                                            ev.position.x,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .relative()
+                                                                    .w_full()
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(color(0xEAEBF2))
+                                                                    // Center 1.0x notch
+                                                                    .child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .top(px(-2.0))
+                                                                            .left(gpui::relative(
+                                                                                0.5,
+                                                                            ))
+                                                                            .ml(px(-1.0))
+                                                                            .w(px(2.0))
+                                                                            .h(px(10.0))
+                                                                            .rounded_full()
+                                                                            .bg(color(0xC6C8D6)),
+                                                                    )
+                                                                    // Spring-animated peach fill
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .rounded_full()
+                                                                            .bg(color(
+                                                                                BRAND_PRIMARY,
+                                                                            ))
+                                                                            .with_spring(
+                                                                                "fx-speed-fill",
+                                                                                SpringAnimation::new(
+                                                                                    SpringConfig::new(
+                                                                                        380.0,
+                                                                                        28.0,
+                                                                                        1.0,
+                                                                                    ),
+                                                                                )
+                                                                                .to(speed_ratio),
+                                                                                |el, r| {
+                                                                                    el.w(gpui::relative(
+                                                                                        r.clamp(0.0, 1.0),
+                                                                                    ))
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                    // Spring-animated glowing thumb
+                                                                    .child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .top(px(-5.0))
+                                                                            .ml(px(-8.0))
+                                                                            .size(px(16.0))
+                                                                            .rounded_full()
+                                                                            .bg(color(BG_WHITE))
+                                                                            .border_2()
+                                                                            .border_color(color(
+                                                                                BRAND_PRIMARY,
+                                                                            ))
+                                                                            .shadow(vec![
+                                                                                make_shadow(
+                                                                                    BRAND_PRIMARY,
+                                                                                    0.32,
+                                                                                    2.0,
+                                                                                    8.0,
+                                                                                ),
+                                                                            ])
+                                                                            .with_spring(
+                                                                                "fx-speed-thumb",
+                                                                                SpringAnimation::new(
+                                                                                    SpringConfig::new(
+                                                                                        380.0,
+                                                                                        28.0,
+                                                                                        1.0,
+                                                                                    ),
+                                                                                )
+                                                                                .to(speed_ratio),
+                                                                                |el, r| {
+                                                                                    el.left(gpui::relative(
+                                                                                        r.clamp(0.0, 1.0),
+                                                                                    ))
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Spring-Sliding Preset Multiplier Strip
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .w_full()
+                                                    .h(px(30.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(9.0))
+                                                    .bg(color(0xF1F2F7))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .when_some(matched_preset, |d, p_idx| {
+                                                        let step_w = 49.0f32;
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(2.0))
+                                                                .left(px(2.0))
+                                                                .w(px(step_w))
+                                                                .h(px(26.0))
+                                                                .rounded(px(7.0))
+                                                                .bg(color(BG_WHITE))
+                                                                .shadow(vec![make_shadow(
+                                                                    0x111114, 0.08, 1.0, 4.0,
+                                                                )])
+                                                                .with_spring(
+                                                                    "fx-preset-pill",
+                                                                    SpringAnimation::new(
+                                                                        SpringConfig::new(
+                                                                            420.0, 30.0, 1.0,
+                                                                        ),
+                                                                    )
+                                                                    .to((p_idx as f32) * step_w),
+                                                                    |el, x| el.left(px(2.0 + x)),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .children(presets.into_iter().enumerate().map(
+                                                        |(i, val)| {
+                                                            let active =
+                                                                matched_preset == Some(i);
+                                                            let lbl = if (val * 100.0).round()
+                                                                as i32
+                                                                % 10
+                                                                == 0
+                                                            {
+                                                                format!("{val:.1}×")
+                                                            } else {
+                                                                format!("{val:.2}×")
+                                                            };
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!("fx-preset-{i}").into(),
+                                                                ))
+                                                                .relative()
+                                                                .flex_1()
+                                                                .h_full()
+                                                                .rounded(px(7.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _ev, _win, cx| {
+                                                                        this.set_fx_speed(val, cx);
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(if active {
+                                                                            gpui::FontWeight::BOLD
+                                                                        } else {
+                                                                            gpui::FontWeight::MEDIUM
+                                                                        })
+                                                                        .text_color(if active {
+                                                                            color(BRAND_PRIMARY)
+                                                                        } else {
+                                                                            color(TEXT_SECONDARY)
+                                                                        })
+                                                                        .child(lbl),
+                                                                )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    // 3. Pitch Studio Card (Spring-Animated Bipolar Slider)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p(px(13.0))
+                                            .rounded(px(16.0))
+                                            .bg(color(BG_WHITE))
+                                            .border_1()
+                                            .border_color(color(0xE2E4EE))
+                                            .shadow(vec![make_shadow(0x111114, 0.04, 2.0, 6.0)])
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_baseline()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_MUTED))
+                                                                    .child("PITCH"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("fx-pitch-readout")
+                                                                    .font_family(FONT_DISPLAY)
+                                                                    .text_size(px(17.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .hover(|s| {
+                                                                        s.text_color(color(
+                                                                            BRAND_PRIMARY,
+                                                                        ))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.set_fx_pitch(
+                                                                                0.0, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(pitch_label),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                div()
+                                                                    .id("fx-pitch-minus")
+                                                                    .w(px(28.0))
+                                                                    .h(px(26.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BG_SUBTLE))
+                                                                    .hover(|s| s.bg(color(BG_HOVER)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(14.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.set_fx_pitch(
+                                                                                this.fx_pitch_st
+                                                                                    - 0.5,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("−"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("fx-pitch-plus")
+                                                                    .w(px(28.0))
+                                                                    .h(px(26.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BG_SUBTLE))
+                                                                    .hover(|s| s.bg(color(BG_HOVER)))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(14.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::BOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.set_fx_pitch(
+                                                                                this.fx_pitch_st
+                                                                                    + 0.5,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child("+"),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Spring-Animated Bipolar Center-Origin Pitch Slider
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .on_children_prepainted({
+                                                        let entity = cx.entity().clone();
+                                                        move |bounds_list, _win, cx| {
+                                                            if let Some(b) =
+                                                                bounds_list.first().copied()
+                                                            {
+                                                                entity.update(cx, |this, _| {
+                                                                    this.fx_pitch_bounds = Some(b);
+                                                                });
+                                                            }
+                                                        }
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("fx-pitch-ruler")
+                                                            .w_full()
+                                                            .h(px(22.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    |this,
+                                                                     ev: &MouseDownEvent,
+                                                                     _win,
+                                                                     cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.dragging_pitch = true;
+                                                                        this.pitch_from_mouse_x(
+                                                                            ev.position.x,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .relative()
+                                                                    .w_full()
+                                                                    .h(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(color(0xEAEBF2))
+                                                                    // Center 0.0 st notch
+                                                                    .child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .top(px(-2.0))
+                                                                            .left(gpui::relative(
+                                                                                0.5,
+                                                                            ))
+                                                                            .ml(px(-1.0))
+                                                                            .w(px(2.0))
+                                                                            .h(px(10.0))
+                                                                            .rounded_full()
+                                                                            .bg(color(0xC6C8D6)),
+                                                                    )
+                                                                    // Spring-animated bipolar fill from 0.5 center
+                                                                    .child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .top_0()
+                                                                            .h_full()
+                                                                            .rounded_full()
+                                                                            .bg(color(
+                                                                                BRAND_PRIMARY,
+                                                                            ))
+                                                                            .with_spring(
+                                                                                "fx-pitch-fill",
+                                                                                SpringAnimation::new(
+                                                                                    SpringConfig::new(
+                                                                                        380.0,
+                                                                                        28.0,
+                                                                                        1.0,
+                                                                                    ),
+                                                                                )
+                                                                                .to(pitch_ratio),
+                                                                                |el, r| {
+                                                                                    let rc = r.clamp(0.0, 1.0);
+                                                                                    let start = rc.min(0.5);
+                                                                                    let span = (rc - 0.5).abs();
+                                                                                    el.left(gpui::relative(start))
+                                                                                        .w(gpui::relative(span))
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                    // Spring-animated thumb
+                                                                    .child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .top(px(-5.0))
+                                                                            .ml(px(-8.0))
+                                                                            .size(px(16.0))
+                                                                            .rounded_full()
+                                                                            .bg(color(BG_WHITE))
+                                                                            .border_2()
+                                                                            .border_color(color(
+                                                                                BRAND_PRIMARY,
+                                                                            ))
+                                                                            .shadow(vec![
+                                                                                make_shadow(
+                                                                                    BRAND_PRIMARY,
+                                                                                    0.32,
+                                                                                    2.0,
+                                                                                    8.0,
+                                                                                ),
+                                                                            ])
+                                                                            .with_spring(
+                                                                                "fx-pitch-thumb",
+                                                                                SpringAnimation::new(
+                                                                                    SpringConfig::new(
+                                                                                        380.0,
+                                                                                        28.0,
+                                                                                        1.0,
+                                                                                    ),
+                                                                                )
+                                                                                .to(pitch_ratio),
+                                                                                |el, r| {
+                                                                                    el.left(gpui::relative(
+                                                                                        r.clamp(0.0, 1.0),
+                                                                                    ))
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    // 4. Spring-Animated Switches Card
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(13.0))
+                                            .py(px(10.0))
+                                            .rounded(px(16.0))
+                                            .bg(color(BG_WHITE))
+                                            .border_1()
+                                            .border_color(color(0xE2E4EE))
+                                            .shadow(vec![make_shadow(0x111114, 0.04, 2.0, 6.0)])
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.0))
+                                            // Switch 1: Vinyl Link
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .child("Vinyl Link"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(color(TEXT_MUTED))
+                                                                    .child("Lock pitch to speed"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        render_spring_switch(
+                                                            "fx-link-toggle",
+                                                            "fx-link-knob",
+                                                            self.fx_link_speed_pitch,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _win, cx| {
+                                                                this.toggle_fx_link(cx);
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div().h(px(1.0)).w_full().bg(color(0xEFEFF5)),
+                                            )
+                                            // Switch 2: Stereo Reverb
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(5.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.5))
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(color(
+                                                                                TEXT_PRIMARY,
+                                                                            ))
+                                                                            .child("Stereo Reverb"),
+                                                                    )
+                                                                    .child(
+                                                                        svg()
+                                                                            .path(
+                                                                                "icons/sparkles.svg",
+                                                                            )
+                                                                            .size(px(12.0))
+                                                                            .text_color(
+                                                                                if self.fx_reverb {
+                                                                                    color(
+                                                                                        BRAND_PRIMARY,
+                                                                                    )
+                                                                                } else {
+                                                                                    color(TEXT_MUTED)
+                                                                                },
+                                                                            ),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(color(TEXT_MUTED))
+                                                                    .child(
+                                                                        "Atmospheric room space",
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        render_spring_switch(
+                                                            "fx-reverb-toggle",
+                                                            "fx-reverb-knob",
+                                                            self.fx_reverb,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _win, cx| {
+                                                                this.fx_reverb = !this.fx_reverb;
+                                                                this.sync_audio_fx();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div().h(px(1.0)).w_full().bg(color(0xEFEFF5)),
+                                            )
+                                            // Switch 3: Persist across tracks
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .child("Keep Across Tracks"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(color(TEXT_MUTED))
+                                                                    .child(
+                                                                        "Persist FX on next song",
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        render_spring_switch(
+                                                            "fx-keep-toggle",
+                                                            "fx-keep-knob",
+                                                            self.fx_keep_across_tracks,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _win, cx| {
+                                                                this.fx_keep_across_tracks =
+                                                                    !this.fx_keep_across_tracks;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    ),
+                                            ),
+                                    )
+                                    .into_any_element()
+                                }
+                                TrayView::Equalizer => {
+                                    // ── View 3: Original 10-Band Loom Studio Equalizer ──
+                                    let band_labels: [&str; 10] = [
+                                        "32", "64", "125", "250", "500", "1k", "2k", "4k", "8k",
+                                        "16k",
+                                    ];
+                                    let eq_cats: [(EqCategory, &str); 3] = [
+                                        (EqCategory::Enhance, "Enhance"),
+                                        (EqCategory::Genres, "Genres"),
+                                        (EqCategory::Devices, "Devices"),
+                                    ];
+                                    let cat_idx = self.eq_category.index();
+
+                                    let presets_list: &[(&'static str, [f32; 10])] =
+                                        match self.eq_category {
+                                            EqCategory::Enhance => &[
+                                                ("Flat", [0.0; 10]),
+                                                (
+                                                    "Bass Boost",
+                                                    [5.5, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0],
+                                                ),
+                                                (
+                                                    "Sub-Bass",
+                                                    [7.5, 5.5, 2.0, 0.0, -0.5, 0.0, 0.0, 0.5, 0.5, 0.0],
+                                                ),
+                                                (
+                                                    "Mid-Bass",
+                                                    [1.5, 4.0, 6.0, 4.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.0],
+                                                ),
+                                                (
+                                                    "Vocals",
+                                                    [-1.5, -1.0, 0.0, 1.5, 3.5, 4.5, 4.0, 2.5, 1.0, 0.5],
+                                                ),
+                                                (
+                                                    "Treble",
+                                                    [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 4.5, 5.5, 6.0],
+                                                ),
+                                                (
+                                                    "Loudness",
+                                                    [5.0, 4.0, 2.0, 0.0, -1.5, -1.0, 0.5, 2.5, 4.5, 5.0],
+                                                ),
+                                            ],
+                                            EqCategory::Genres => &[
+                                                (
+                                                    "Hip-Hop",
+                                                    [5.5, 4.5, 2.5, 1.0, -1.0, 0.0, 1.5, 2.5, 3.0, 2.0],
+                                                ),
+                                                (
+                                                    "Electronic",
+                                                    [6.0, 5.0, 2.0, 0.0, -1.5, 0.5, 1.5, 3.5, 4.5, 4.0],
+                                                ),
+                                                (
+                                                    "Pop",
+                                                    [1.5, 2.5, 2.0, 0.5, 0.0, 1.0, 2.0, 2.5, 2.0, 1.5],
+                                                ),
+                                                (
+                                                    "Rock",
+                                                    [4.0, 3.0, 1.5, -0.5, -1.5, 0.5, 2.5, 3.5, 3.5, 2.5],
+                                                ),
+                                                (
+                                                    "R&B",
+                                                    [4.5, 4.0, 2.5, 1.0, -0.5, 1.0, 2.0, 1.5, 2.0, 2.5],
+                                                ),
+                                                (
+                                                    "Jazz",
+                                                    [2.0, 1.5, 1.0, 2.0, -1.0, -0.5, 1.0, 2.0, 2.5, 2.0],
+                                                ),
+                                                (
+                                                    "Classical",
+                                                    [2.5, 2.0, 0.5, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.5],
+                                                ),
+                                            ],
+                                            EqCategory::Devices => &[
+                                                (
+                                                    "Headphones",
+                                                    [2.5, 2.0, 1.0, 0.0, -0.5, 0.5, 1.5, 2.0, 2.5, 3.0],
+                                                ),
+                                                (
+                                                    "Earbuds",
+                                                    [4.0, 3.0, 1.5, 0.0, 0.5, 1.5, 2.0, 2.5, 2.0, 1.5],
+                                                ),
+                                                (
+                                                    "Laptop",
+                                                    [-2.0, 3.0, 4.5, 3.0, 1.0, 1.5, 2.5, 3.0, 2.0, 1.0],
+                                                ),
+                                                (
+                                                    "Speakers",
+                                                    [1.5, 1.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5],
+                                                ),
+                                                (
+                                                    "Car Audio",
+                                                    [3.5, 2.5, -1.0, -1.5, 0.5, 1.5, 2.5, 2.5, 3.0, 2.0],
+                                                ),
+                                                (
+                                                    "Late Night",
+                                                    [-4.0, -2.5, -1.0, 0.5, 2.0, 3.0, 2.5, 1.5, 0.5, -0.5],
+                                                ),
+                                            ],
+                                        };
+
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(11.0))
+                                        // Header: Back + Title + Reset + Master Toggle
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px(px(2.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .id("eq-back-to-menu")
+                                                                .size(px(28.0))
+                                                                .rounded(px(9.0))
+                                                                .bg(color(BG_WHITE))
+                                                                .border_1()
+                                                                .border_color(color(0xE0E2EC))
+                                                                .hover(|s| s.bg(color(BG_SUBTLE)))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _win, cx| {
+                                                                        this.set_tray_view(
+                                                                            TrayView::Menu,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    svg()
+                                                                        .path(
+                                                                            "icons/chevron-left.svg",
+                                                                        )
+                                                                        .size(px(13.0))
+                                                                        .text_color(color(
+                                                                            TEXT_PRIMARY,
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(FONT_DISPLAY)
+                                                                .text_size(px(15.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::BOLD,
+                                                                )
+                                                                .text_color(color(TEXT_PRIMARY))
+                                                                .child("Equalizer"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .when(eq_non_flat, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .id("eq-reset-btn")
+                                                                    .px(px(9.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BRAND_TINT))
+                                                                    .border_1()
+                                                                    .border_color(color(
+                                                                        BRAND_PEACH,
+                                                                    ))
+                                                                    .hover(|s| {
+                                                                        s.bg(color(0xFDE0D2))
+                                                                    })
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(color(
+                                                                        BRAND_PRIMARY,
+                                                                    ))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.reset_eq(cx);
+                                                                        },
+                                                                    ))
+                                                                    .child("Flat"),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            render_spring_switch(
+                                                                "eq-master-toggle",
+                                                                "eq-master-knob",
+                                                                eq_on,
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _win, cx| {
+                                                                    this.eq_enabled =
+                                                                        !this.eq_enabled;
+                                                                    this.sync_eq();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
+                                        // Spring-Sliding Preset Category Bar (Enhance | Genres | Devices)
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(32.0))
+                                                .p(px(2.0))
+                                                .rounded(px(10.0))
+                                                .bg(color(0xE4E6F0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .child({
+                                                    let step_w = 134.0f32;
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(2.0))
+                                                        .left(px(2.0))
+                                                        .w(px(step_w))
+                                                        .h(px(28.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(color(BG_WHITE))
+                                                        .shadow(vec![make_shadow(
+                                                            0x111114, 0.08, 1.0, 4.0,
+                                                        )])
+                                                        .with_spring(
+                                                            "eq-cat-pill",
+                                                            SpringAnimation::new(
+                                                                SpringConfig::new(420.0, 30.0, 1.0),
+                                                            )
+                                                            .to((cat_idx as f32) * step_w),
+                                                            |el, x| el.left(px(2.0 + x)),
+                                                        )
+                                                })
+                                                .children(eq_cats.into_iter().map(
+                                                    |(cat, label)| {
+                                                        let active = self.eq_category == cat;
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("eq-cat-{label}").into(),
+                                                            ))
+                                                            .relative()
+                                                            .flex_1()
+                                                            .h_full()
+                                                            .rounded(px(8.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _ev, _win, cx| {
+                                                                    this.eq_category = cat;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(if active {
+                                                                        gpui::FontWeight::BOLD
+                                                                    } else {
+                                                                        gpui::FontWeight::MEDIUM
+                                                                    })
+                                                                    .text_color(if active {
+                                                                        color(TEXT_PRIMARY)
+                                                                    } else {
+                                                                        color(TEXT_SECONDARY)
+                                                                    })
+                                                                    .child(label),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        // Preset Chips Wrap Grid
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .children(presets_list.iter().enumerate().map(
+                                                    |(i, &(name, bands))| {
+                                                        let active =
+                                                            self.eq_preset_name == name && eq_on;
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("eq-pre-{cat_idx}-{i}")
+                                                                    .into(),
+                                                            ))
+                                                            .h(px(27.0))
+                                                            .px(px(10.0))
+                                                            .rounded(px(9.0))
+                                                            .bg(if active {
+                                                                color(BRAND_PRIMARY)
+                                                            } else {
+                                                                color(BG_WHITE)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                color(BRAND_PRIMARY)
+                                                            } else {
+                                                                color(0xE2E4EE)
+                                                            })
+                                                            .hover(move |s| {
+                                                                if active {
+                                                                    s
+                                                                } else {
+                                                                    s.border_color(color(
+                                                                        BRAND_PEACH,
+                                                                    ))
+                                                                    .bg(color(BRAND_TINT))
+                                                                }
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _ev, _win, cx| {
+                                                                    this.apply_eq_preset(
+                                                                        name, bands, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(if active {
+                                                                        color(TEXT_ON_BRAND)
+                                                                    } else {
+                                                                        color(TEXT_PRIMARY)
+                                                                    })
+                                                                    .child(name),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        // 10-Band Vertical Studio Fader Console (Spring-Animated!)
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px(px(10.0))
+                                                .py(px(12.0))
+                                                .rounded(px(16.0))
+                                                .bg(color(BG_WHITE))
+                                                .border_1()
+                                                .border_color(color(0xE2E4EE))
+                                                .shadow(vec![make_shadow(0x111114, 0.04, 2.0, 6.0)])
+                                                .opacity(if eq_on { 1.0 } else { 0.52 })
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(2.0))
+                                                .children((0..10).map(|i| {
+                                                    let db = self.eq_bands[i];
+                                                    // 0.0 = top (+12 dB), 0.5 = center (0 dB), 1.0 = bottom (-12 dB)
+                                                    let top_ratio =
+                                                        ((12.0 - db) / 24.0).clamp(0.0, 1.0);
+                                                    let db_str = if db > 0.25 {
+                                                        format!("+{:.0}", db)
+                                                    } else if db < -0.25 {
+                                                        format!("{:.0}", db)
+                                                    } else {
+                                                        "0".to_string()
+                                                    };
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        // Clickable dB value (click to snap band to 0 dB)
+                                                        .child(
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    format!("eq-val-{i}").into(),
+                                                                ))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(if db.abs() > 0.25 {
+                                                                    gpui::FontWeight::BOLD
+                                                                } else {
+                                                                    gpui::FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(if db.abs() > 0.25 {
+                                                                    color(BRAND_PRIMARY)
+                                                                } else {
+                                                                    color(TEXT_MUTED)
+                                                                })
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _ev, _win, cx| {
+                                                                        this.set_eq_band(
+                                                                            i, 0.0, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(db_str),
+                                                        )
+                                                        // Vertical Interactive Fader Track
+                                                        .child(
+                                                            div()
+                                                                .w(px(26.0))
+                                                                .h(px(126.0))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .on_children_prepainted({
+                                                                    let entity =
+                                                                        cx.entity().clone();
+                                                                    move |bounds_list, _win, cx| {
+                                                                        if let Some(b) = bounds_list
+                                                                            .first()
+                                                                            .copied()
+                                                                        {
+                                                                            entity.update(
+                                                                                cx,
+                                                                                |this, _| {
+                                                                                    this.eq_band_bounds
+                                                                                        [i] =
+                                                                                        Some(b);
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .id(ElementId::Name(
+                                                                            format!(
+                                                                                "eq-fader-{i}"
+                                                                            )
+                                                                            .into(),
+                                                                        ))
+                                                                        .w(px(26.0))
+                                                                        .h(px(126.0))
+                                                                        .flex()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(
+                                                                                move |this,
+                                                                                      ev: &MouseDownEvent,
+                                                                                      _win,
+                                                                                      cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.dragging_eq_band = Some(i);
+                                                                                    this.eq_band_from_mouse_y(i, ev.position.y, cx);
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .relative()
+                                                                                .w(px(5.0))
+                                                                                .h_full()
+                                                                                .rounded_full()
+                                                                                .bg(color(0xEAEBF2))
+                                                                                // Center 0 dB hairline notch
+                                                                                .child(
+                                                                                    div()
+                                                                                        .absolute()
+                                                                                        .top(
+                                                                                            gpui::relative(
+                                                                                                0.5,
+                                                                                            ),
+                                                                                        )
+                                                                                        .left(px(
+                                                                                            -3.0,
+                                                                                        ))
+                                                                                        .w(px(11.0))
+                                                                                        .h(px(1.5))
+                                                                                        .rounded_full()
+                                                                                        .bg(color(
+                                                                                            0xCDD0DE,
+                                                                                        )),
+                                                                                )
+                                                                                // Spring-animated bipolar fill from 0 dB center
+                                                                                .child(
+                                                                                    div()
+                                                                                        .absolute()
+                                                                                        .left_0()
+                                                                                        .w_full()
+                                                                                        .rounded_full()
+                                                                                        .bg(color(
+                                                                                            BRAND_PRIMARY,
+                                                                                        ))
+                                                                                        .with_spring(
+                                                                                            ElementId::Name(
+                                                                                                format!(
+                                                                                                    "eq-fill-{i}"
+                                                                                                )
+                                                                                                .into(),
+                                                                                            ),
+                                                                                            SpringAnimation::new(
+                                                                                                SpringConfig::new(
+                                                                                                    380.0,
+                                                                                                    28.0,
+                                                                                                    1.0,
+                                                                                                ),
+                                                                                            )
+                                                                                            .to(top_ratio),
+                                                                                            |el, r| {
+                                                                                                let rc = r.clamp(0.0, 1.0);
+                                                                                                let start = rc.min(0.5);
+                                                                                                let span = (rc - 0.5).abs();
+                                                                                                el.top(gpui::relative(start))
+                                                                                                    .h(gpui::relative(span))
+                                                                                            },
+                                                                                        ),
+                                                                                )
+                                                                                // Spring-animated fader thumb
+                                                                                .child(
+                                                                                    div()
+                                                                                        .absolute()
+                                                                                        .left(px(
+                                                                                            -4.5,
+                                                                                        ))
+                                                                                        .mt(px(
+                                                                                            -7.0,
+                                                                                        ))
+                                                                                        .size(px(
+                                                                                            14.0,
+                                                                                        ))
+                                                                                        .rounded_full()
+                                                                                        .bg(color(
+                                                                                            BG_WHITE,
+                                                                                        ))
+                                                                                        .border_2()
+                                                                                        .border_color(
+                                                                                            color(
+                                                                                                BRAND_PRIMARY,
+                                                                                            ),
+                                                                                        )
+                                                                                        .shadow(vec![
+                                                                                            make_shadow(
+                                                                                                BRAND_PRIMARY,
+                                                                                                0.28,
+                                                                                                1.5,
+                                                                                                6.0,
+                                                                                            ),
+                                                                                        ])
+                                                                                        .with_spring(
+                                                                                            ElementId::Name(
+                                                                                                format!(
+                                                                                                    "eq-thumb-{i}"
+                                                                                                )
+                                                                                                .into(),
+                                                                                            ),
+                                                                                            SpringAnimation::new(
+                                                                                                SpringConfig::new(
+                                                                                                    380.0,
+                                                                                                    28.0,
+                                                                                                    1.0,
+                                                                                                ),
+                                                                                            )
+                                                                                            .to(top_ratio),
+                                                                                            |el, r| {
+                                                                                                el.top(gpui::relative(
+                                                                                                    r.clamp(0.0, 1.0),
+                                                                                                ))
+                                                                                            },
+                                                                                        ),
+                                                                                ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        // Frequency Label
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(color(TEXT_MUTED))
+                                                                .child(band_labels[i]),
+                                                        )
+                                                })),
+                                        )
+                                        .into_any_element()
+                                }
+                                TrayView::VisualLyrics => {
+                                    // ── View 4: Visual Lyrics Studio Picker (Completely Separate from Classic Lyrics!) ──
+                                    let has_syl = self.has_syllable_lyrics();
+                                    let lyrics_pending = self.lyrics_loading
+                                        || (self.current_track.is_some()
+                                            && self.current_lyrics.is_none());
+
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(11.0))
+                                        // Header: Back + Title + Syllable Sync Status Pill
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px(px(2.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .id("vis-back-to-menu")
+                                                                .size(px(28.0))
+                                                                .rounded(px(9.0))
+                                                                .bg(color(BG_WHITE))
+                                                                .border_1()
+                                                                .border_color(color(0xE0E2EC))
+                                                                .hover(|s| s.bg(color(BG_SUBTLE)))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _win, cx| {
+                                                                        this.set_tray_view(
+                                                                            TrayView::Menu,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    svg()
+                                                                        .path(
+                                                                            "icons/chevron-left.svg",
+                                                                        )
+                                                                        .size(px(13.0))
+                                                                        .text_color(color(
+                                                                            TEXT_PRIMARY,
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(FONT_DISPLAY)
+                                                                .text_size(px(15.0))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::BOLD,
+                                                                )
+                                                                .text_color(color(TEXT_PRIMARY))
+                                                                .child("Visual Lyrics"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded_full()
+                                                        .bg(if has_syl {
+                                                            color(0xDCFCE7)
+                                                        } else if lyrics_pending {
+                                                            color(BRAND_TINT)
+                                                        } else {
+                                                            color(BG_SUBTLE)
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(if has_syl {
+                                                            color(0x15803D)
+                                                        } else if lyrics_pending {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(TEXT_MUTED)
+                                                        })
+                                                        .child(if has_syl {
+                                                            "Syllable Ready"
+                                                        } else if lyrics_pending {
+                                                            "Ready to Load"
+                                                        } else {
+                                                            "Syllable Only"
+                                                        }),
+                                                ),
+                                        )
+                                        // 2-Column Visual Mode Showcase (Tunnel & Book)
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(10.0))
+                                                .children(VisualLyricsMode::ALL.into_iter().map(
+                                                    |m| {
+                                                        let active = self.visual_open
+                                                            && self.visual_lyrics_mode == m;
+                                                        let lbl = m.label();
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("vis-card-{lbl}").into(),
+                                                            ))
+                                                            .flex_1()
+                                                            .p(px(8.0))
+                                                            .rounded(px(15.0))
+                                                            .bg(color(BG_WHITE))
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                color(BRAND_PRIMARY)
+                                                            } else {
+                                                                color(0xE2E4EE)
+                                                            })
+                                                            .shadow(vec![make_shadow(
+                                                                0x111114, 0.05, 2.0, 6.0,
+                                                            )])
+                                                            .opacity(
+                                                                if has_syl || lyrics_pending {
+                                                                    1.0
+                                                                } else {
+                                                                    0.56
+                                                                },
+                                                            )
+                                                            .hover(move |s| {
+                                                                s.border_color(color(BRAND_PRIMARY))
+                                                            })
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(8.0))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _ev, _win, cx| {
+                                                                    this.open_visual_lyrics_mode(
+                                                                        m, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                visual_lyrics::render_mode_preview_swatch(m),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px(2.0))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.5))
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(if active {
+                                                                                color(BRAND_PRIMARY)
+                                                                            } else {
+                                                                                color(TEXT_PRIMARY)
+                                                                            })
+                                                                            .child(lbl),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.0))
+                                                                            .text_color(color(
+                                                                                TEXT_MUTED,
+                                                                            ))
+                                                                            .child(m.tag()),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        .into_any_element()
+                                }
+                            })
+                            // Smooth transition whenever switching between Studio Tools Menu & Audio FX
+                            .with_animation(
+                                ElementId::Name(format!("tray-view-{view_rev}").into()),
+                                Animation::new(Duration::from_millis(190)),
+                                |el, delta| {
+                                    let ease = 1.0 - (1.0 - delta).powi(3);
+                                    el.opacity(ease).pt(px((1.0 - ease) * 6.0))
+                                },
+                            ),
+                    )
+                    // Smooth spring-like slide-up + fade entrance when opening the tray
+                    .with_animation(
+                        ElementId::Name(format!("tray-enter-{rev}").into()),
+                        Animation::new(Duration::from_millis(240)),
+                        |el, delta| {
+                            let ease = 1.0 - (1.0 - delta).powi(3);
+                            el.opacity(ease)
+                                .bottom(px(94.0 - (1.0 - ease) * 18.0))
+                        },
+                    ),
+            )
+    }
 }
 
 impl Render for HomeView {
@@ -11033,19 +14068,38 @@ impl Render for HomeView {
                 if this.dragging_volume {
                     this.volume_from_mouse_x(ev.position.x, cx);
                 }
+                if this.dragging_speed {
+                    this.speed_from_mouse_x(ev.position.x, cx);
+                }
+                if this.dragging_pitch {
+                    this.pitch_from_mouse_x(ev.position.x, cx);
+                }
+                if let Some(band_idx) = this.dragging_eq_band {
+                    this.eq_band_from_mouse_y(band_idx, ev.position.y, cx);
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
-                    if this.seeking || this.dragging_volume {
+                    if this.seeking
+                        || this.dragging_volume
+                        || this.dragging_speed
+                        || this.dragging_pitch
+                        || this.dragging_eq_band.is_some()
+                    {
                         this.seeking = false;
                         this.dragging_volume = false;
+                        this.dragging_speed = false;
+                        this.dragging_pitch = false;
+                        this.dragging_eq_band = None;
                         cx.notify();
                     }
                 }),
             )
-            // Either Dynamic Ambient Lyrics Theater OR Pure-White Studio App Shell
-            .child(if self.lyrics_open {
+            // Dedicated Visual Lyrics Stage OR Classic Ambient Lyrics Theater OR Pure-White App Shell
+            .child(if self.visual_open {
+                self.render_visual_lyrics_stage(cx).into_any_element()
+            } else if self.lyrics_open {
                 self.render_lyrics_theater(cx).into_any_element()
             } else {
                 div()
@@ -11130,6 +14184,10 @@ impl Render for HomeView {
                     )
                     .child(self.render_player_bar(cx))
                     .into_any_element()
+            })
+            // Windows-Style Studio Tools Tray Popover (Speed, Pitch, Reverb & Future Tools)
+            .when(self.tray_open && !self.lyrics_open && !self.visual_open, |d| {
+                d.child(self.render_tools_tray_popover(cx))
             })
             // Right-Click Floating Context Menu
             .when_some(self.context_menu.clone(), |d, menu| {
