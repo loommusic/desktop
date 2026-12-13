@@ -2971,17 +2971,20 @@ impl HomeView {
             let half = size_px * 0.5;
             let cell = |idx: usize| {
                 let u = &tile_urls[idx];
-                if let Some(im) = self.image_cache.get(u).cloned() {
-                    img(im)
-                        .size(px(half))
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element()
+                let base = if let Some(im) = self.image_cache.get(u).cloned() {
+                    img(im).size(px(half)).object_fit(ObjectFit::Cover)
                 } else {
                     img("images/playlist-empty.jpg")
                         .size(px(half))
                         .object_fit(ObjectFit::Cover)
-                        .into_any_element()
+                };
+                match idx {
+                    0 => base.rounded_tl(px(radius_px)),
+                    1 => base.rounded_tr(px(radius_px)),
+                    2 => base.rounded_bl(px(radius_px)),
+                    _ => base.rounded_br(px(radius_px)),
                 }
+                .into_any_element()
             };
             return div()
                 .size(px(size_px))
