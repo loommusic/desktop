@@ -1,9 +1,9 @@
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-const LOOM_SVG: &[u8] = include_bytes!("../../assets/loomsvg.svg");
-const LOOM_WHITE_SVG: &[u8] = include_bytes!("../../assets/loomsvgwhite.svg");
-const GRADIENT_JPEG: &[u8] = include_bytes!("../../assets/gradient.jpeg");
+const LOOM_SVG: &[u8] = include_bytes!("../assets/icons/loom.svg");
+const LOOM_WHITE_SVG: &[u8] = include_bytes!("../assets/icons/loom-white.svg");
+const GRADIENT_JPEG: &[u8] = include_bytes!("../assets/images/gradient.jpeg");
 const PLAYLIST_EMPTY_JPG: &[u8] = include_bytes!("../assets/images/playlist-empty.jpg");
 const BOOK_PAPER_JPG: &[u8] = include_bytes!("../assets/images/book-paper.jpg");
 

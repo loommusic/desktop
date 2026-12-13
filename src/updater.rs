@@ -94,7 +94,8 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
         return Ok(None);
     }
 
-    // Prefer Inno Setup installer (`Loom-Setup-*.exe`), fall back to any Windows `.exe` asset
+    // Pick the best release asset for the current OS (Windows Setup .exe, macOS .dmg, Linux .tar.gz / .AppImage)
+    #[cfg(target_os = "windows")]
     let asset = release
         .assets
         .iter()
@@ -107,6 +108,33 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
                 .assets
                 .iter()
                 .find(|a| a.name.to_lowercase().ends_with(".exe"))
+        });
+
+    #[cfg(target_os = "macos")]
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().ends_with(".dmg"))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.to_lowercase().contains("macos"))
+        });
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.to_lowercase().ends_with(".appimage"))
+        .or_else(|| {
+            release
+                .assets
+                .iter()
+                .find(|a| {
+                    let low = a.name.to_lowercase();
+                    low.contains("linux") && low.ends_with(".tar.gz")
+                })
         });
 
     let Some(asset) = asset else {
@@ -178,14 +206,38 @@ pub fn download_and_launch_installer(info: &UpdateInfo) -> Result<PathBuf, Strin
         .map_err(|e| format!("Could not write installer: {e}"))?;
     drop(file);
 
-    // Launch installer: Inno Setup supports /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
-    let is_setup = info.asset_name.to_lowercase().contains("setup");
-    let mut cmd = Command::new(&target_path);
-    if is_setup {
-        cmd.args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]);
+    // Launch platform installer / package
+    #[cfg(target_os = "windows")]
+    {
+        let is_setup = info.asset_name.to_lowercase().contains("setup");
+        let mut cmd = Command::new(&target_path);
+        if is_setup {
+            cmd.args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch installer: {e}"))?;
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&target_path)
+            .spawn()
+            .map_err(|e| format!("Failed to open macOS update: {e}"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let low = info.asset_name.to_lowercase();
+        if low.ends_with(".appimage") {
+            let _ = Command::new("chmod").args(["+x"]).arg(&target_path).status();
+            Command::new(&target_path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch AppImage: {e}"))?;
+        } else {
+            let _ = Command::new("xdg-open").arg(&update_dir).spawn();
+        }
+    }
 
     Ok(target_path)
 }

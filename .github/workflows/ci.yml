@@ -11,11 +11,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-windows:
-    name: Build Windows (Rust + GPUI)
-    runs-on: windows-latest
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows x64
+          - os: ubuntu-latest
+            label: Linux x64
+          - os: macos-latest
+            label: macOS arm64
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Checkout repository (Windows SHA-256)
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -23,6 +34,27 @@ jobs:
           $ref = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.head_ref }}" } else { "${{ github.ref_name }}" }
           git clone --depth=1 --branch "$ref" "https://x-access-token:$($env:GH_TOKEN)@github.com/${{ github.repository }}.git" .
           git config --global --add safe.directory "$PWD"
+
+      - name: Checkout repository (Unix SHA-256)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}"
+          git clone --depth=1 --branch "$REF" "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" .
+          git config --global --add safe.directory "$PWD"
+
+      - name: Install Linux native dependencies (GPUI + ALSA + D-Bus)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config cmake \
+            libasound2-dev libdbus-1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable

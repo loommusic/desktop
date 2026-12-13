@@ -1,6 +1,6 @@
 [package]
 name = "loom-desktop"
-version = "1.0.0"
+version = "26.12.1"
 edition = "2024"
 description = "Loom — Native GPU-accelerated desktop music client built with GPUI"
 

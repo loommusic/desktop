@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "loom-desktop"
-version = "1.0.0"
+version = "26.12.1"
 dependencies = [
  "gpui",
  "gpui_platform",
