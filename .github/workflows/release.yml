@@ -24,8 +24,13 @@ jobs:
     name: Build & Publish Windows Release
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth=1 --branch "${{ github.ref_name }}" "https://x-access-token:$($env:GH_TOKEN)@github.com/${{ github.repository }}.git" .
+          git config --global --add safe.directory "$PWD"
 
       - name: Resolve version & tag
         id: ver

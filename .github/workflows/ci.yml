@@ -15,8 +15,14 @@ jobs:
     name: Build Windows (Rust + GPUI)
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ref = if ("${{ github.event_name }}" -eq "pull_request") { "${{ github.head_ref }}" } else { "${{ github.ref_name }}" }
+          git clone --depth=1 --branch "$ref" "https://x-access-token:$($env:GH_TOKEN)@github.com/${{ github.repository }}.git" .
+          git config --global --add safe.directory "$PWD"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
