@@ -321,6 +321,7 @@ struct PlaylistCreateResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiPlaylistItem {
+    #[serde(alias = "itemId")]
     pub id: String,
     pub track: ApiTrack,
 }
@@ -673,6 +674,19 @@ struct WrappedResponse {
     wrapped: ApiWrapped,
 }
 
+fn deserialize_failed_tracks<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Number(n) => Ok(n.as_u64().unwrap_or(0) as u32),
+        serde_json::Value::Array(arr) => Ok(arr.len() as u32),
+        _ => Ok(0),
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiImportJob {
     pub id: String,
@@ -684,7 +698,11 @@ pub struct ApiImportJob {
     pub total_tracks: u32,
     #[serde(rename = "matchedTracks", default)]
     pub matched_tracks: u32,
-    #[serde(rename = "failedTracks", default)]
+    #[serde(
+        rename = "failedTracks",
+        default,
+        deserialize_with = "deserialize_failed_tracks"
+    )]
     pub failed_tracks: u32,
     pub error: Option<String>,
     #[serde(rename = "targetPlaylistId")]
@@ -813,6 +831,57 @@ pub fn update_me(
     let parsed: MeResponse =
         serde_json::from_str(&text).map_err(|_| "Invalid profile response.".to_string())?;
     Ok(parsed.user)
+}
+
+#[derive(Debug, Deserialize)]
+struct AvatarUploadResponse {
+    #[serde(rename = "avatarUrl")]
+    avatar_url: String,
+}
+
+/// Upload a new profile picture to `POST /api/v1/me/avatar` as multipart/form-data.
+/// Automatically resizes & compresses the chosen image to a crisp 256×256 JPEG (<50KB).
+pub fn upload_avatar(token: &str, raw_image_bytes: &[u8]) -> Result<String, String> {
+    let decoded = image::load_from_memory(raw_image_bytes)
+        .map_err(|_| "Unsupported image format (use JPG, PNG, or WebP).".to_string())?;
+    let square = decoded.resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3);
+    let mut jpeg_bytes = Vec::new();
+    square
+        .write_to(
+            &mut std::io::Cursor::new(&mut jpeg_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .map_err(|_| "Failed to encode avatar image.".to_string())?;
+
+    let boundary = "----LoomAvatarBoundary9f8e7d6c";
+    let mut body: Vec<u8> = Vec::with_capacity(jpeg_bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"file\"; filename=\"avatar.jpg\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: image/jpeg\r\n\r\n");
+    body.extend_from_slice(&jpeg_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let url = format!("{DEFAULT_API_URL}/me/avatar");
+    let mut res = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .send(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to upload avatar."));
+    }
+    let parsed: AvatarUploadResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid avatar response.".to_string())?;
+    Ok(parsed.avatar_url)
 }
 
 pub fn import_playlist(

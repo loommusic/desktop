@@ -71,7 +71,7 @@ impl SymphoniaSource {
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|e| format!("Audio decoder init failed: {e}"))?;
 
-        Ok(Self {
+        let mut source = Self {
             format,
             decoder,
             track_id,
@@ -79,7 +79,11 @@ impl SymphoniaSource {
             sample_idx: 0,
             channels,
             sample_rate,
-        })
+        };
+        // Pre-decode the first packet BEFORE handing to rodio so `channels()` and `sample_rate()`
+        // reflect the true decoded stream spec rather than container header defaults!
+        source.decode_next_packet();
+        Ok(source)
     }
 
     fn decode_next_packet(&mut self) -> bool {
@@ -294,6 +298,11 @@ impl AudioEngine {
     }
 
     pub fn load_and_play(&self, bytes: Vec<u8>, volume: f32) {
+        // Synchronously reset position & has_track BEFORE sending async command so the 120fps
+        // ticker NEVER reads a stale position from the previous track (fixes lyrics jumping to end!)
+        self.has_track.store(false, Ordering::SeqCst);
+        self.position_ms.store(0, Ordering::SeqCst);
+        self.finished.store(false, Ordering::SeqCst);
         let _ = self.tx.send(AudioCmd::LoadAndPlay { bytes, volume });
     }
 
@@ -306,6 +315,7 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, ms: u64) {
+        self.position_ms.store(ms, Ordering::SeqCst);
         let _ = self.tx.send(AudioCmd::Seek(ms));
     }
 
@@ -314,6 +324,10 @@ impl AudioEngine {
     }
 
     pub fn stop(&self) {
+        self.has_track.store(false, Ordering::SeqCst);
+        self.is_playing.store(false, Ordering::SeqCst);
+        self.position_ms.store(0, Ordering::SeqCst);
+        self.finished.store(false, Ordering::SeqCst);
         let _ = self.tx.send(AudioCmd::Stop);
     }
 

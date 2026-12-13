@@ -253,6 +253,7 @@ fn parse_duration_text(s: &str) -> Option<u64> {
 fn collect_ytm_candidates(
     val: &serde_json::Value,
     target_title: &str,
+    target_artist: &str,
     target_duration_ms: u64,
     out: &mut Vec<CandidateVideo>,
 ) {
@@ -269,20 +270,27 @@ fn collect_ytm_candidates(
                         }
                     }
                     let joined_lower = texts.join(" ").to_lowercase();
+                    let title_low = target_title.to_lowercase();
+                    let artist_low = target_artist.to_lowercase();
                     let mut score = 100i64;
-                    if joined_lower.contains(&target_title.to_lowercase()) {
-                        score += 40;
+                    if !title_low.is_empty() && joined_lower.contains(&title_low) {
+                        score += 45;
                     }
-                    if joined_lower.contains("remix") && !target_title.to_lowercase().contains("remix")
-                    {
+                    if !artist_low.is_empty() && joined_lower.contains(&artist_low) {
+                        score += 45;
+                    }
+                    if joined_lower.contains("remix") && !title_low.contains("remix") {
                         score -= 35;
                     }
-                    if joined_lower.contains("live") && !target_title.to_lowercase().contains("live")
-                    {
+                    if joined_lower.contains("live") && !title_low.contains("live") {
                         score -= 30;
                     }
-                    if joined_lower.contains("slowed") || joined_lower.contains("sped up") {
-                        score -= 45;
+                    if joined_lower.contains("slowed")
+                        || joined_lower.contains("sped up")
+                        || joined_lower.contains("reverb")
+                        || joined_lower.contains("8d audio")
+                    {
+                        score -= 55;
                     }
                     if target_duration_ms > 0 && dur_ms > 0 {
                         let diff_sec = (target_duration_ms as i64 - dur_ms as i64).abs() / 1000;
@@ -302,12 +310,12 @@ fn collect_ytm_candidates(
                 }
             }
             for v in map.values() {
-                collect_ytm_candidates(v, target_title, target_duration_ms, out);
+                collect_ytm_candidates(v, target_title, target_artist, target_duration_ms, out);
             }
         }
         serde_json::Value::Array(arr) => {
             for v in arr {
-                collect_ytm_candidates(v, target_title, target_duration_ms, out);
+                collect_ytm_candidates(v, target_title, target_artist, target_duration_ms, out);
             }
         }
         _ => {}
@@ -360,12 +368,112 @@ fn collect_runs_text(val: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Find the best matching YouTube Music videoId for a Loom catalog track
-pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
+/// Collect scored videoRenderer candidates from standard YouTube WEB search
+fn collect_web_video_candidates(
+    val: &serde_json::Value,
+    target_title: &str,
+    target_artist: &str,
+    target_duration_ms: u64,
+    out: &mut Vec<CandidateVideo>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("videoRenderer") {
+                if let Some(vid) = r.get("videoId").and_then(|v| v.as_str()) {
+                    if vid.len() == 11 {
+                        let title = r
+                            .pointer("/title/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let owner = r
+                            .pointer("/ownerText/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let dur_ms = r
+                            .pointer("/lengthText/simpleText")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_duration_text)
+                            .unwrap_or(0);
+
+                        let joined = format!("{title} {owner}").to_lowercase();
+                        let t_low = target_title.to_lowercase();
+                        let a_low = target_artist.to_lowercase();
+                        let mut score = 80i64;
+                        if !t_low.is_empty() && joined.contains(&t_low) {
+                            score += 50;
+                        }
+                        if !a_low.is_empty() && joined.contains(&a_low) {
+                            score += 50;
+                        }
+                        if joined.contains("official") {
+                            score += 20;
+                        }
+                        if joined.contains("live") && !t_low.contains("live") {
+                            score -= 40;
+                        }
+                        if joined.contains("remix") && !t_low.contains("remix") {
+                            score -= 40;
+                        }
+                        if joined.contains("slowed")
+                            || joined.contains("sped up")
+                            || joined.contains("cover")
+                            || joined.contains("karaoke")
+                            || joined.contains("instrumental")
+                        {
+                            score -= 60;
+                        }
+                        if target_duration_ms > 0 && dur_ms > 0 {
+                            let diff_sec =
+                                (target_duration_ms as i64 - dur_ms as i64).abs() / 1000;
+                            if diff_sec <= 5 {
+                                score += 60;
+                            } else if diff_sec <= 12 {
+                                score += 30;
+                            } else {
+                                score -= diff_sec.min(90);
+                            }
+                        }
+                        out.push(CandidateVideo {
+                            video_id: vid.to_string(),
+                            duration_ms: dur_ms,
+                            score,
+                        });
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_web_video_candidates(
+                    v,
+                    target_title,
+                    target_artist,
+                    target_duration_ms,
+                    out,
+                );
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_web_video_candidates(
+                    v,
+                    target_title,
+                    target_artist,
+                    target_duration_ms,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Find ordered fallback YouTube videoIds for a track (primary YTM official song + alternate
+/// standard YouTube official audio/video candidates in case the Topic track is LOGIN_REQUIRED!).
+pub fn find_youtube_video_candidates(track: &ApiTrack) -> Result<Vec<String>, String> {
     let artist = track.artists.first().map(String::as_str).unwrap_or("");
     let query = format!("{} {}", track.title, artist).trim().to_string();
+    let mut results: Vec<String> = Vec::new();
 
-    // 1. Primary: YouTube Music WEB_REMIX search filtered strictly to official Songs
+    // 1. Primary: YouTube Music WEB_REMIX search filtered to official Songs
     let ytm_payload = serde_json::json!({
         "context": {
             "client": {
@@ -381,7 +489,10 @@ pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
 
     if let Ok(mut res) = http_agent(10)
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
         .header("Origin", "https://music.youtube.com")
         .send_json(&ytm_payload)
     {
@@ -389,17 +500,23 @@ pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
             if let Ok(text) = res.body_mut().read_to_string() {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                     let mut candidates = Vec::new();
-                    collect_ytm_candidates(&json, &track.title, track.duration_ms, &mut candidates);
+                    collect_ytm_candidates(
+                        &json,
+                        &track.title,
+                        artist,
+                        track.duration_ms,
+                        &mut candidates,
+                    );
                     candidates.sort_by(|a, b| b.score.cmp(&a.score));
                     if let Some(best) = candidates.first() {
-                        return Ok(best.video_id.clone());
+                        results.push(best.video_id.clone());
                     }
                 }
             }
         }
     }
 
-    // 2. Fallback: Standard YouTube InnerTube search
+    // 2. Alternate official candidates from standard YouTube WEB search (rescues LOGIN_REQUIRED Topic uploads like M83 Midnight City!)
     let yt_payload = serde_json::json!({
         "context": {
             "client": {
@@ -409,20 +526,419 @@ pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
                 "gl": "US"
             }
         },
-        "query": format!("{query} audio")
+        "query": format!("{query} official")
     });
 
-    let mut res = http_agent(10)
+    if let Ok(mut res) = http_agent(10)
         .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
         .send_json(&yt_payload)
-        .map_err(|e| format!("YouTube search failed: {e}"))?;
+    {
+        if let Ok(text) = res.body_mut().read_to_string() {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                let mut web_cands = Vec::new();
+                collect_web_video_candidates(
+                    &json,
+                    &track.title,
+                    artist,
+                    track.duration_ms,
+                    &mut web_cands,
+                );
+                web_cands.sort_by(|a, b| b.score.cmp(&a.score));
+                for c in web_cands.into_iter().take(3) {
+                    if !results.contains(&c.video_id) {
+                        results.push(c.video_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        Err("No YouTube Music match found for this track.".into())
+    } else {
+        Ok(results)
+    }
+}
+
+/// Find the single best matching YouTube Music videoId for a Loom catalog track
+pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
+    find_youtube_video_candidates(track)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No YouTube Music match found for this track.".into())
+}
+
+/// Resolve and download playable audio trying the cached videoId first, then automatically
+/// falling back to alternate official videoIds if a Topic upload returns LOGIN_REQUIRED!
+pub fn resolve_track_audio_with_fallback(
+    track: &ApiTrack,
+    cached_vid: Option<String>,
+    quality: &str,
+) -> Result<(String, ResolvedAudio, Vec<u8>), String> {
+    let mut tried: Vec<String> = Vec::new();
+    let mut last_err = "Could not resolve playable audio stream.".to_string();
+
+    if let Some(vid) = cached_vid {
+        tried.push(vid.clone());
+        match resolve_and_download_audio(&vid, quality) {
+            Ok((resolved, bytes)) => return Ok((vid, resolved, bytes)),
+            Err(e) => last_err = e,
+        }
+    }
+
+    let candidates = find_youtube_video_candidates(track)?;
+    for vid in candidates {
+        if tried.contains(&vid) {
+            continue;
+        }
+        tried.push(vid.clone());
+        match resolve_and_download_audio(&vid, quality) {
+            Ok((resolved, bytes)) => return Ok((vid, resolved, bytes)),
+            Err(e) => last_err = e,
+        }
+    }
+
+    Err(last_err)
+}
+
+fn collect_radio_panel_items(
+    val: &serde_json::Value,
+    out: &mut Vec<(String, ApiTrack)>,
+    seen_vids: &mut std::collections::HashSet<String>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("playlistPanelVideoRenderer") {
+                if let Some(vid) = r.get("videoId").and_then(|v| v.as_str()) {
+                    if vid.len() == 11 && seen_vids.insert(vid.to_string()) {
+                        let title = r
+                            .pointer("/title/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let artist = r
+                            .pointer("/longBylineText/runs/0/text")
+                            .or_else(|| r.pointer("/shortBylineText/runs/0/text"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown artist")
+                            .trim()
+                            .to_string();
+                        let dur_ms = r
+                            .pointer("/lengthText/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_duration_text)
+                            .unwrap_or(0);
+                        let cover_url = r
+                            .pointer("/thumbnail/thumbnails")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(|v| v.as_str())
+                            .map(|u| {
+                                // Upgrade YTM thumbnail size to crisp 544×544 square when possible
+                                if let Some(idx) = u.find("=w") {
+                                    format!("{}=w544-h544-l90-rj", &u[..idx])
+                                } else {
+                                    u.to_string()
+                                }
+                            });
+
+                        if !title.is_empty() {
+                            let track = ApiTrack {
+                                id: format!("yt:{vid}"),
+                                title,
+                                artists: vec![artist],
+                                album: None,
+                                duration_ms: dur_ms,
+                                cover_url,
+                            };
+                            out.push((vid.to_string(), track));
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_radio_panel_items(v, out, seen_vids);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_radio_panel_items(v, out, seen_vids);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Real YouTube Music ML Radio (`RDAMVM<videoId>`) via WEB_REMIX `/youtubei/v1/next`.
+/// Returns genuine, high-relevance song recommendations with their exact videoIds & 544×544 covers.
+pub fn fetch_radio_tracks(
+    seed_video_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, ApiTrack)>, String> {
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20250317.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "videoId": seed_video_id,
+        "playlistId": format!("RDAMVM{seed_video_id}"),
+        "isAudioOnly": true
+    });
+
+    let mut res = http_agent(12)
+        .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .header("Origin", "https://music.youtube.com")
+        .send_json(&payload)
+        .map_err(|e| format!("Radio request failed: {e}"))?;
+
+    if !(200..300).contains(&res.status().as_u16()) {
+        return Err(format!("Radio returned HTTP {}", res.status().as_u16()));
+    }
 
     let text = res.body_mut().read_to_string().unwrap_or_default();
     let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| "Invalid YouTube search response".to_string())?;
+        serde_json::from_str(&text).map_err(|_| "Invalid radio response".to_string())?;
 
-    extract_ytm_video_id(&json).ok_or_else(|| "No YouTube Music match found for this track.".into())
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(seed_video_id.to_string()); // exclude the seed itself
+    collect_radio_panel_items(&json, &mut items, &mut seen);
+    items.truncate(limit);
+    Ok(items)
+}
+
+fn collect_genre_buttons(val: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("musicNavigationButtonRenderer") {
+                if let (Some(title), Some(params)) = (
+                    r.pointer("/buttonText/runs/0/text").and_then(|v| v.as_str()),
+                    r.pointer("/clickCommand/browseEndpoint/params")
+                        .and_then(|v| v.as_str()),
+                ) {
+                    out.push((title.to_string(), params.to_string()));
+                }
+            }
+            for v in map.values() {
+                collect_genre_buttons(v, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_genre_buttons(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_vl_playlist_ids(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(id) = map.get("browseId").and_then(|v| v.as_str()) {
+                if id.starts_with("VL") && !out.iter().any(|x| x == id) {
+                    out.push(id.to_string());
+                }
+            }
+            for v in map.values() {
+                collect_vl_playlist_ids(v, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_vl_playlist_ids(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_playlist_browse_tracks(
+    val: &serde_json::Value,
+    out: &mut Vec<(String, ApiTrack)>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(vid) = extract_ytm_video_id(r) {
+                    if seen.insert(vid.clone()) {
+                        let cols = r.get("flexColumns").and_then(|v| v.as_array());
+                        let title = cols
+                            .and_then(|c| c.first())
+                            .and_then(|c0| {
+                                c0.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            })
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let artist = cols
+                            .and_then(|c| c.get(1))
+                            .and_then(|c1| {
+                                c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            })
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown artist")
+                            .trim()
+                            .to_string();
+                        let mut texts = Vec::new();
+                        collect_runs_text(r, &mut texts);
+                        let dur_ms = texts
+                            .iter()
+                            .rev()
+                            .find_map(|t| parse_duration_text(t))
+                            .unwrap_or(0);
+                        let cover_url = r
+                            .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(|v| v.as_str())
+                            .map(|u| {
+                                if let Some(idx) = u.find("=w") {
+                                    format!("{}=w544-h544-l90-rj", &u[..idx])
+                                } else {
+                                    u.to_string()
+                                }
+                            });
+
+                        if !title.is_empty() {
+                            out.push((
+                                vid.clone(),
+                                ApiTrack {
+                                    id: format!("yt:{vid}"),
+                                    title,
+                                    artists: vec![artist],
+                                    album: None,
+                                    duration_ms: dur_ms,
+                                    cover_url,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_playlist_browse_tracks(v, out, seen);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_playlist_browse_tracks(v, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fetch genuine curated tracks for a real musical genre/mood from YouTube Music's official
+/// `FEmusic_moods_and_genres` catalog (NEVER a literal text search for the genre word!).
+pub fn fetch_genre_tracks(genre_name: &str, limit: usize) -> Result<Vec<(String, ApiTrack)>, String> {
+    let client_ctx = serde_json::json!({
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20250317.01.00",
+            "hl": "en",
+            "gl": "US"
+        }
+    });
+
+    // 1. Fetch official Moods & Genres directory
+    let mut gres = http_agent(10)
+        .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .header("Origin", "https://music.youtube.com")
+        .send_json(&serde_json::json!({
+            "context": client_ctx,
+            "browseId": "FEmusic_moods_and_genres"
+        }))
+        .map_err(|e| format!("Genre browse failed: {e}"))?;
+
+    let gtext = gres.body_mut().read_to_string().unwrap_or_default();
+    let gjson: serde_json::Value =
+        serde_json::from_str(&gtext).map_err(|_| "Invalid genre directory".to_string())?;
+
+    let mut cats = Vec::new();
+    collect_genre_buttons(&gjson, &mut cats);
+
+    let needle = genre_name.to_lowercase();
+    let params = cats
+        .iter()
+        .find(|(t, _)| t.to_lowercase() == needle)
+        .or_else(|| cats.iter().find(|(t, _)| t.to_lowercase().contains(&needle)))
+        .map(|(_, p)| p.clone())
+        .ok_or_else(|| format!("Genre \"{genre_name}\" unavailable."))?;
+
+    // 2. Browse the selected genre category to get its official curated playlists
+    let mut cres = http_agent(10)
+        .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .header("Origin", "https://music.youtube.com")
+        .send_json(&serde_json::json!({
+            "context": client_ctx,
+            "browseId": "FEmusic_moods_and_genres_category",
+            "params": params
+        }))
+        .map_err(|e| format!("Genre category failed: {e}"))?;
+
+    let ctext = cres.body_mut().read_to_string().unwrap_or_default();
+    let cjson: serde_json::Value =
+        serde_json::from_str(&ctext).map_err(|_| "Invalid genre category".to_string())?;
+
+    let mut pl_ids = Vec::new();
+    collect_vl_playlist_ids(&cjson, &mut pl_ids);
+    let playlist_browse_id = pl_ids
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("No curated playlist found for {genre_name}."))?;
+
+    // 3. Browse the official curated playlist and extract its real tracks
+    let mut pres = http_agent(12)
+        .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .header("Origin", "https://music.youtube.com")
+        .send_json(&serde_json::json!({
+            "context": client_ctx,
+            "browseId": playlist_browse_id
+        }))
+        .map_err(|e| format!("Playlist browse failed: {e}"))?;
+
+    let ptext = pres.body_mut().read_to_string().unwrap_or_default();
+    let pjson: serde_json::Value =
+        serde_json::from_str(&ptext).map_err(|_| "Invalid genre playlist".to_string())?;
+
+    let mut tracks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_playlist_browse_tracks(&pjson, &mut tracks, &mut seen);
+    tracks.truncate(limit);
+    if tracks.is_empty() {
+        return Err(format!("No tracks found for {genre_name}."));
+    }
+    Ok(tracks)
 }
 
 fn collect_stream_candidates(
@@ -433,7 +949,7 @@ fn collect_stream_candidates(
         return Vec::new();
     };
 
-    let mut adaptive_m4a: Vec<(u64, String, u64, Option<u64>)> = Vec::new();
+    let mut adaptive_m4a: Vec<(i64, String, u64, Option<u64>)> = Vec::new();
 
     if let Some(adaptive) = streaming_data.get("adaptiveFormats").and_then(|v| v.as_array()) {
         for fmt in adaptive {
@@ -441,10 +957,58 @@ fn collect_stream_candidates(
                 continue;
             };
             let mime = fmt.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
-            if !mime.starts_with("audio/mp4") {
+            if !mime.starts_with("audio/mp4") || !mime.contains("mp4a") {
                 continue;
             }
-            let bitrate = fmt.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+            let itag = fmt.get("itag").and_then(|v| v.as_u64()).unwrap_or(0);
+            let sample_rate = fmt
+                .get("audioSampleRate")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            // NEVER select 22.05kHz HE-AAC SBR (itag 139 / mp4a.40.5) which decodes muffled
+            // like a cassette tape without SBR — skip it so we move on to a clean 44.1/48kHz AAC-LC stream!
+            if itag == 139 || mime.contains("mp4a.40.5") || (sample_rate > 0 && sample_rate < 44_100)
+            {
+                continue;
+            }
+            let channels = fmt.get("audioChannels").and_then(|v| v.as_u64()).unwrap_or(2);
+            let avg_bitrate = fmt
+                .get("averageBitrate")
+                .and_then(|v| v.as_u64())
+                .or_else(|| fmt.get("bitrate").and_then(|v| v.as_u64()))
+                .unwrap_or(0);
+            let quality_str = fmt.get("audioQuality").and_then(|v| v.as_str()).unwrap_or("");
+
+            // CRITICAL: Always prefer full-bandwidth 44.1/48kHz AAC-LC (mp4a.40.2, itag 141/140)
+            // over 22.05kHz HE-AAC SBR (mp4a.40.5, itag 139) which sometimes reports bogus peak
+            // bitrates on YouTube and decodes muffled like a cassette tape without SBR!
+            let mut score: i64 = (avg_bitrate.min(512_000)) as i64;
+            if mime.contains("mp4a.40.2") {
+                score += 20_000_000;
+            } else if mime.contains("mp4a.40.5") {
+                score -= 20_000_000;
+            }
+            if sample_rate >= 44_100 {
+                score += 10_000_000;
+            }
+            match quality_str {
+                "AUDIO_QUALITY_HIGH" => score += 5_000_000,
+                "AUDIO_QUALITY_MEDIUM" => score += 3_000_000,
+                "AUDIO_QUALITY_LOW" => score -= 3_000_000,
+                _ => {}
+            }
+            if itag == 141 {
+                score += 4_000_000;
+            } else if itag == 140 {
+                score += 2_000_000;
+            } else if itag == 139 {
+                score -= 10_000_000;
+            }
+            if channels == 2 {
+                score += 1_000_000;
+            }
+
             let dur_ms = fmt
                 .get("approxDurationMs")
                 .and_then(|v| v.as_str())
@@ -454,11 +1018,10 @@ fn collect_stream_candidates(
                 .get("contentLength")
                 .and_then(|v| v.as_str())
                 .and_then(|s| s.parse::<u64>().ok());
-            adaptive_m4a.push((bitrate, url.to_string(), dur_ms, content_len));
+            adaptive_m4a.push((score, url.to_string(), dur_ms, content_len));
         }
     }
 
-    // Always prefer itag 140 (~128kbps AAC) first on high/medium, and avoid flaky low-bitrate itags first
     adaptive_m4a.sort_by(|a, b| b.0.cmp(&a.0));
 
     adaptive_m4a
@@ -850,8 +1413,8 @@ mod tests {
     #[test]
     fn test_live_youtube_vr_playback() {
         for (title, artist, dur) in [
-            ("Let It Happen", "Tame Impala", 467_000u64),
-            ("Skydweller", "SCH", 200_000u64),
+            ("Midnight City", "M83", 244_000u64),
+            ("Nouvelles", "PLK", 180_000u64),
         ] {
             let track = ApiTrack {
                 id: "test".into(),
@@ -861,9 +1424,9 @@ mod tests {
                 duration_ms: dur,
                 cover_url: None,
             };
-            let vid = find_youtube_video_id(&track).expect("should find videoId");
-            let (resolved, bytes) =
-                resolve_and_download_audio(&vid, "high").expect("should resolve & download audio");
+            let (vid, resolved, bytes) =
+                resolve_track_audio_with_fallback(&track, None, "high")
+                    .expect("should resolve & download audio with fallback");
             let mut source = crate::audio::SymphoniaSource::from_bytes(bytes.clone())
                 .expect("SymphoniaSource should decode stream");
             use rodio::Source;
@@ -872,13 +1435,14 @@ mod tests {
             let total_samples = source.by_ref().count();
             let decoded_secs = total_samples as f64 / (sr * ch);
             println!(
-                "[{title} - {artist}] vid={vid} client={} partial={} bytes={} decoded={:.2}s",
+                "[{title} - {artist}] vid={vid} client={} partial={} sr={sr}Hz ch={ch} bytes={} decoded={:.2}s",
                 resolved.client_used,
                 resolved.is_partial_preview,
                 bytes.len(),
                 decoded_secs
             );
             assert!(!resolved.is_partial_preview, "{title} returned partial preview!");
+            assert!(sr >= 44_100.0, "{title} decoded at low sample rate {sr}Hz!");
             assert!(decoded_secs > 120.0, "{title} decoded only {decoded_secs:.2}s");
         }
     }

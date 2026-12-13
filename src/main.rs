@@ -3,6 +3,7 @@ mod app;
 mod assets;
 mod audio;
 mod components;
+mod media_controls;
 mod theme;
 mod views;
 mod youtube;
@@ -18,6 +19,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(LoomAssets)
         .run(|cx: &mut App| {
+            // Load bundled custom typography (Plus Jakarta Sans + Bricolage Grotesque)
+            assets::load_custom_fonts(cx);
             // Always run Loom's GPU animations regardless of Windows' reduced-motion setting
             cx.set_reduce_motion(false);
             let bounds = Bounds::centered(None, size(px(1160.0), px(740.0)), cx);

@@ -4,6 +4,30 @@ use std::borrow::Cow;
 const LOOM_SVG: &[u8] = include_bytes!("../../assets/loomsvg.svg");
 const LOOM_WHITE_SVG: &[u8] = include_bytes!("../../assets/loomsvgwhite.svg");
 const GRADIENT_JPEG: &[u8] = include_bytes!("../../assets/gradient.jpeg");
+const PLAYLIST_EMPTY_JPG: &[u8] = include_bytes!("../assets/images/playlist-empty.jpg");
+
+// Custom Bundled Fonts (SIL Open Font License)
+const FONT_PJS_REGULAR: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Regular.ttf");
+const FONT_PJS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Medium.ttf");
+const FONT_PJS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf");
+const FONT_PJS_BOLD: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Bold.ttf");
+const FONT_BRIC_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/BricolageGrotesque-SemiBold.ttf");
+const FONT_BRIC_BOLD: &[u8] = include_bytes!("../assets/fonts/BricolageGrotesque-Bold.ttf");
+const FONT_BRIC_EXTRABOLD: &[u8] =
+    include_bytes!("../assets/fonts/BricolageGrotesque-ExtraBold.ttf");
+
+pub fn load_custom_fonts(cx: &mut gpui::App) {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(FONT_PJS_REGULAR),
+        Cow::Borrowed(FONT_PJS_MEDIUM),
+        Cow::Borrowed(FONT_PJS_SEMIBOLD),
+        Cow::Borrowed(FONT_PJS_BOLD),
+        Cow::Borrowed(FONT_BRIC_SEMIBOLD),
+        Cow::Borrowed(FONT_BRIC_BOLD),
+        Cow::Borrowed(FONT_BRIC_EXTRABOLD),
+    ];
+    let _ = cx.text_system().add_fonts(fonts);
+}
 
 // Split layers of loomsvgwhite.svg so the two woven strokes animate organically on AuthView
 const LOOM_TOP_WHITE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="100%" height="100%"><g fill="none" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"><path d="M 412,450 C 375,400 325,380 280,382 C 210,385 178,440 182,505 C 186,565 245,595 280,565 C 305,545 292,495 282,435 C 268,350 282,280 355,280 C 415,280 445,350 500,350 C 555,350 585,280 645,280 C 718,280 732,350 718,435 C 708,495 695,545 720,565 C 755,595 814,565 818,505 C 822,440 790,385 720,382 C 675,380 625,400 588,450" /></g></svg>"##;
@@ -59,6 +83,18 @@ const PH_SIGN_OUT: &[u8] = include_bytes!("../assets/icons/sign-out.svg");
 const PH_USER: &[u8] = include_bytes!("../assets/icons/user.svg");
 const PH_MUSIC_NOTES: &[u8] = include_bytes!("../assets/icons/music-notes.svg");
 const PH_YOUTUBE: &[u8] = include_bytes!("../assets/icons/youtube.svg");
+const PH_QUEUE: &[u8] = include_bytes!("../assets/icons/queue.svg");
+const PH_DOTS_THREE: &[u8] = include_bytes!("../assets/icons/dots-three.svg");
+const PH_RADIO: &[u8] = include_bytes!("../assets/icons/radio.svg");
+const PH_PLAY_NEXT: &[u8] = include_bytes!("../assets/icons/play-next.svg");
+const PH_LIST_PLUS: &[u8] = include_bytes!("../assets/icons/list-plus.svg");
+const PH_SHARE: &[u8] = include_bytes!("../assets/icons/share.svg");
+const PH_EXPAND: &[u8] = include_bytes!("../assets/icons/expand.svg");
+const PH_GRID: &[u8] = include_bytes!("../assets/icons/grid.svg");
+const PH_LIST: &[u8] = include_bytes!("../assets/icons/list.svg");
+const PH_COPY: &[u8] = include_bytes!("../assets/icons/copy.svg");
+const PH_SPARKLES: &[u8] = include_bytes!("../assets/icons/sparkles.svg");
+const PH_X: &[u8] = include_bytes!("../assets/icons/x.svg");
 
 pub struct LoomAssets;
 
@@ -70,6 +106,7 @@ impl AssetSource for LoomAssets {
             "icons/loom-top-white.svg" => Some(LOOM_TOP_WHITE_SVG),
             "icons/loom-bottom-white.svg" => Some(LOOM_BOTTOM_WHITE_SVG),
             "images/gradient.jpeg" => Some(GRADIENT_JPEG),
+            "images/playlist-empty.jpg" => Some(PLAYLIST_EMPTY_JPG),
             "icons/discord.svg" => Some(DISCORD_SVG),
             "icons/google-blue.svg" => Some(GOOGLE_BLUE_SVG),
             "icons/google-green.svg" => Some(GOOGLE_GREEN_SVG),
@@ -113,6 +150,18 @@ impl AssetSource for LoomAssets {
             "icons/user.svg" => Some(PH_USER),
             "icons/music-notes.svg" => Some(PH_MUSIC_NOTES),
             "icons/youtube.svg" => Some(PH_YOUTUBE),
+            "icons/queue.svg" => Some(PH_QUEUE),
+            "icons/dots-three.svg" => Some(PH_DOTS_THREE),
+            "icons/radio.svg" => Some(PH_RADIO),
+            "icons/play-next.svg" => Some(PH_PLAY_NEXT),
+            "icons/list-plus.svg" => Some(PH_LIST_PLUS),
+            "icons/share.svg" => Some(PH_SHARE),
+            "icons/expand.svg" => Some(PH_EXPAND),
+            "icons/grid.svg" => Some(PH_GRID),
+            "icons/list.svg" => Some(PH_LIST),
+            "icons/copy.svg" => Some(PH_COPY),
+            "icons/sparkles.svg" => Some(PH_SPARKLES),
+            "icons/x.svg" => Some(PH_X),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -125,6 +174,7 @@ impl AssetSource for LoomAssets {
             "icons/loom-top-white.svg".into(),
             "icons/loom-bottom-white.svg".into(),
             "images/gradient.jpeg".into(),
+            "images/playlist-empty.jpg".into(),
             "icons/discord.svg".into(),
             "icons/google-blue.svg".into(),
             "icons/google-green.svg".into(),
@@ -168,6 +218,18 @@ impl AssetSource for LoomAssets {
             "icons/user.svg".into(),
             "icons/music-notes.svg".into(),
             "icons/youtube.svg".into(),
+            "icons/queue.svg".into(),
+            "icons/dots-three.svg".into(),
+            "icons/radio.svg".into(),
+            "icons/play-next.svg".into(),
+            "icons/list-plus.svg".into(),
+            "icons/share.svg".into(),
+            "icons/expand.svg".into(),
+            "icons/grid.svg".into(),
+            "icons/list.svg".into(),
+            "icons/copy.svg".into(),
+            "icons/sparkles.svg".into(),
+            "icons/x.svg".into(),
         ])
     }
 }

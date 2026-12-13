@@ -1,5 +1,9 @@
 use gpui::{BoxShadow, Hsla, Rgba, point, px, rgb, rgba};
 
+// Loom Custom Typography (Bundled via assets::load_custom_fonts)
+pub const FONT_UI: &str = "Plus Jakarta Sans";
+pub const FONT_DISPLAY: &str = "Bricolage Grotesque";
+
 // Loom Light Theme (Default) — Pure Crisp White + Neutral Grays + Peach/Terracotta Accent (#EE7D52)
 pub const BG_WHITE: u32 = 0xFFFFFF;
 pub const BG_ALABASTER: u32 = 0xF7F7F9;
