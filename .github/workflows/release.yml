@@ -60,9 +60,10 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ needs.prepare.outputs.version }}"
-          $toml = Get-Content -Raw Cargo.toml
-          $toml = $toml -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`""
-          Set-Content -NoNewline Cargo.toml $toml
+          $path = Join-Path $PWD "Cargo.toml"
+          $toml = [System.IO.File]::ReadAllText($path)
+          $toml = [regex]::Replace($toml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
+          [System.IO.File]::WriteAllText($path, $toml)
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -196,15 +197,16 @@ jobs:
           git config --global --add safe.directory "$PWD"
 
       - name: Sync Cargo.toml version
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
         run: |
-          VER="${{ needs.prepare.outputs.version }}"
-          python3 -c '
-          import re, pathlib
+          python3 - << 'PY'
+          import os, re, pathlib
           p = pathlib.Path("Cargo.toml")
-          s = p.read_text()
-          s = re.sub(r"(?m)^version\s*=\s*\"[^\"]+\"", f"version = \"'"$VER"'\"", s, count=1)
+          ver = os.environ["VER"]
+          s = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', p.read_text(), count=1)
           p.write_text(s)
-          '
+          PY
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
