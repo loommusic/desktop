@@ -5,8 +5,10 @@ mod app;
 mod assets;
 mod audio;
 mod components;
+mod connect;
 mod media_controls;
 mod theme;
+mod updater;
 mod views;
 mod youtube;
 
@@ -18,6 +20,7 @@ use gpui::{
 };
 
 fn main() {
+    theme::load_appearance();
     gpui_platform::application()
         .with_assets(LoomAssets)
         .run(|cx: &mut App| {

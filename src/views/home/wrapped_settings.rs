@@ -619,13 +619,13 @@ impl HomeView {
             .unwrap_or(2);
         let sections: [(SettingsSection, &str, &str); 4] = [
             (SettingsSection::Account, "Account", "icons/user.svg"),
+            (SettingsSection::Appearance, "Appearance", "icons/sparkles.svg"),
             (SettingsSection::Playback, "Playback", "icons/sliders.svg"),
             (
                 SettingsSection::Integrations,
                 "Integrations",
                 "icons/youtube.svg",
             ),
-            (SettingsSection::Devices, "Devices", "icons/devices.svg"),
         ];
         let sec_idx = self.settings_section.index();
         let set_rev = self.settings_anim_rev;
@@ -740,6 +740,24 @@ impl HomeView {
                             .pt(px(12.0))
                             .border_t_1()
                             .border_color(color(BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                self.render_secondary_btn(
+                                    "settings-check-updates",
+                                    if self.update_checking {
+                                        "Checking..."
+                                    } else {
+                                        "Check for Updates"
+                                    },
+                                    Some("icons/import.svg"),
+                                )
+                                .w_full()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.check_for_updates(true, cx);
+                                })),
+                            )
                             .child(
                                 self.render_secondary_btn(
                                     "settings-sidebar-signout",
@@ -750,6 +768,17 @@ impl HomeView {
                                 .on_click(cx.listener(|_this, _ev, _win, cx| {
                                     cx.emit(HomeViewEvent::SignOut);
                                 })),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_size(px(11.0))
+                                    .text_color(color(TEXT_MUTED))
+                                    .child(format!(
+                                        "Loom Desktop v{}",
+                                        crate::updater::CURRENT_VERSION
+                                    )),
                             ),
                     ),
             )
@@ -1067,6 +1096,297 @@ impl HomeView {
                             )
                             .into_any_element(),
 
+                        SettingsSection::Appearance => {
+                            let is_dark = crate::theme::is_dark_mode();
+                            let active_accent = crate::theme::current_accent_rgb();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(20.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_DISPLAY)
+                                                .text_size(px(26.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(color(TEXT_PRIMARY))
+                                                .child("Appearance"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(color(TEXT_MUTED))
+                                                .child("Personalize Loom's theme and signature accent color."),
+                                        ),
+                                )
+                                // Theme Mode Card (Light / Dark)
+                                .child(
+                                    div()
+                                        .p(px(22.0))
+                                        .rounded(px(18.0))
+                                        .bg(color(BG_ALABASTER))
+                                        .border_1()
+                                        .border_color(color(BORDER_SUBTLE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(14.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Theme Mode"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(color(TEXT_MUTED))
+                                                        .child("Switch between pure crisp Light mode and studio Dark mode."),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(14.0))
+                                                .children([
+                                                    (false, "Light", "Pure white studio canvas", 0xFFFFFFu32, 0xF1F1F5u32, 0x111114u32),
+                                                    (true, "Dark", "Deep midnight obsidian", 0x0E0E13u32, 0x1D1D27u32, 0xF5F5FAu32),
+                                                ].into_iter().map(|(dark_opt, title, sub, bg_hex, card_hex, fg_hex)| {
+                                                    let selected = is_dark == dark_opt;
+                                                    div()
+                                                        .id(ElementId::Name(format!("theme-opt-{title}").into()))
+                                                        .flex_1()
+                                                        .p(px(14.0))
+                                                        .rounded(px(16.0))
+                                                        .bg(color(BG_WHITE))
+                                                        .border_2()
+                                                        .border_color(if selected {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(BORDER_SUBTLE)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                            this.set_dark_mode(dark_opt, cx);
+                                                        }))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(12.0))
+                                                        // Mini visual mockup preview
+                                                        .child(
+                                                            div()
+                                                                .h(px(74.0))
+                                                                .w_full()
+                                                                .rounded(px(11.0))
+                                                                .bg(crate::theme::raw_color(bg_hex))
+                                                                .border_1()
+                                                                .border_color(color(BORDER_DEFAULT))
+                                                                .p(px(10.0))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(58.0))
+                                                                                .h(px(8.0))
+                                                                                .rounded_full()
+                                                                                .bg(crate::theme::raw_color(fg_hex))
+                                                                                .opacity(0.85),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(22.0))
+                                                                                .h(px(8.0))
+                                                                                .rounded_full()
+                                                                                .bg(color(BRAND_PRIMARY)),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .gap(px(6.0))
+                                                                        .children((0..3).map(|_| {
+                                                                            div()
+                                                                                .flex_1()
+                                                                                .h(px(28.0))
+                                                                                .rounded(px(7.0))
+                                                                                .bg(crate::theme::raw_color(card_hex))
+                                                                        })),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(px(2.0))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(14.0))
+                                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                                .text_color(color(TEXT_PRIMARY))
+                                                                                .child(title),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(11.5))
+                                                                                .text_color(color(TEXT_MUTED))
+                                                                                .child(sub),
+                                                                        ),
+                                                                )
+                                                                .when(selected, |d| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .size(px(22.0))
+                                                                            .rounded_full()
+                                                                            .bg(color(BRAND_PRIMARY))
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_center()
+                                                                            .child(
+                                                                                svg()
+                                                                                    .path("icons/check.svg")
+                                                                                    .size(px(12.0))
+                                                                                    .text_color(color(TEXT_ON_BRAND)),
+                                                                            ),
+                                                                    )
+                                                                }),
+                                                        )
+                                                })),
+                                        ),
+                                )
+                                // Accent Color Card
+                                .child(
+                                    div()
+                                        .p(px(22.0))
+                                        .rounded(px(18.0))
+                                        .bg(color(BG_ALABASTER))
+                                        .border_1()
+                                        .border_color(color(BORDER_SUBTLE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(16.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(14.5))
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(color(TEXT_PRIMARY))
+                                                                .child("Accent Color"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .text_color(color(TEXT_MUTED))
+                                                                .child("Highlights buttons, active controls, and playback progress."),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded_full()
+                                                        .bg(color(BRAND_TINT))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(BRAND_PRIMARY))
+                                                        .child(format!("#{:06X}", active_accent)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(10.0))
+                                                .children(crate::theme::ACCENT_PRESETS.into_iter().map(|(name, hex)| {
+                                                    let selected = active_accent == hex;
+                                                    div()
+                                                        .id(ElementId::Name(format!("accent-{hex:06X}").into()))
+                                                        .px(px(12.0))
+                                                        .py(px(9.0))
+                                                        .rounded(px(13.0))
+                                                        .bg(color(BG_WHITE))
+                                                        .border_2()
+                                                        .border_color(if selected {
+                                                            crate::theme::raw_color(hex)
+                                                        } else {
+                                                            color(BORDER_SUBTLE)
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                            this.set_accent_rgb(hex, cx);
+                                                        }))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(9.0))
+                                                        .child(
+                                                            div()
+                                                                .size(px(20.0))
+                                                                .rounded_full()
+                                                                .bg(crate::theme::raw_color(hex))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .when(selected, |d| {
+                                                                    d.child(
+                                                                        svg()
+                                                                            .path("icons/check.svg")
+                                                                            .size(px(11.0))
+                                                                            .text_color(color(TEXT_ON_BRAND)),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(if selected {
+                                                                    gpui::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui::FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(color(TEXT_PRIMARY))
+                                                                .child(name),
+                                                        )
+                                                })),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+
                         SettingsSection::Playback => div()
                             .flex()
                             .flex_col()
@@ -1361,103 +1681,6 @@ impl HomeView {
                                                 ),
                                         )
                                     }),
-                            )
-                            .into_any_element(),
-
-                        SettingsSection::Devices => div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(20.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_DISPLAY)
-                                    .text_size(px(26.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child("Devices"),
-                            )
-                            .child(
-                                div()
-                                    .p(px(20.0))
-                                    .rounded(px(18.0))
-                                    .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .p(px(12.0))
-                                            .rounded(px(12.0))
-                                            .bg(color(BG_WHITE))
-                                            .border_1()
-                                            .border_color(color(BORDER_SUBTLE))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/devices.svg")
-                                                            .size(px(18.0))
-                                                            .text_color(color(BRAND_PRIMARY)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.5))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(color(TEXT_PRIMARY))
-                                                            .child("Windows • Loom Desktop"),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(color(SUCCESS))
-                                                    .child("This device"),
-                                            ),
-                                    )
-                                    .children(self.connect_devices.iter().map(|dev| {
-                                        div()
-                                            .p(px(12.0))
-                                            .rounded(px(12.0))
-                                            .bg(color(BG_WHITE))
-                                            .border_1()
-                                            .border_color(color(BORDER_SUBTLE))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child(dev.device_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(if dev.is_active {
-                                                        color(BRAND_PRIMARY)
-                                                    } else {
-                                                        color(TEXT_MUTED)
-                                                    })
-                                                    .child(if dev.is_active {
-                                                        "Active".to_string()
-                                                    } else {
-                                                        dev.device_type.clone()
-                                                    }),
-                                            )
-                                    })),
                             )
                             .into_any_element(),
                     })

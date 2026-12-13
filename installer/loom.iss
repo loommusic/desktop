@@ -1,6 +1,8 @@
 ; Loom Desktop Windows Setup Script (Inno Setup 6)
 #define MyAppName "Loom"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "Nordic Project"
 #define MyAppURL "https://nordicproject.tech"
 #define MyAppExeName "Loom.exe"

@@ -91,9 +91,9 @@ impl Render for WindowChrome {
         let max_target = self.max_btn.target();
         let close_target = self.close_btn.target();
         let is_dark = self.dark;
-        let icon_rest = if is_dark { 0xF0F0F5 } else { TEXT_SECONDARY };
-        let icon_hover = if is_dark { 0xFFFFFF } else { TEXT_PRIMARY };
-        let close_rest = if is_dark { 0xFFFFFF } else { TEXT_PRIMARY };
+        let icon_rest = if is_dark { 0xE6E6EE } else { TEXT_SECONDARY };
+        let icon_hover = if is_dark { TEXT_ON_BRAND } else { TEXT_PRIMARY };
+        let close_rest = if is_dark { TEXT_ON_BRAND } else { TEXT_PRIMARY };
         let hover_bg = if is_dark { 0xFFFFFF } else { BG_HOVER };
         let press_bg = if is_dark { 0xFFFFFF } else { 0xE2DAD1 };
         let hover_bg_alpha = if is_dark { 0.18 } else { 0.85 };

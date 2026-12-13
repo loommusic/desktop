@@ -7,9 +7,501 @@ impl HomeView {
         visual_lyrics::has_syllable_lyrics(self.current_lyrics.as_ref())
     }
 
+    pub(super) fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if crate::theme::is_dark_mode() == dark {
+            return;
+        }
+        crate::theme::set_dark_mode(dark);
+        self.sync_window_chrome_for_lyrics(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_accent_rgb(&mut self, rgb_hex: u32, cx: &mut Context<Self>) {
+        if crate::theme::current_accent_rgb() == (rgb_hex & 0xFFFFFF) {
+            return;
+        }
+        crate::theme::set_accent_rgb(rgb_hex);
+        cx.notify();
+    }
+
+    pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_dismissed = false;
+            cx.notify();
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::updater::check_for_update() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_checking = false;
+                match res {
+                    Ok(Some(info)) => {
+                        view.available_update = Some(info);
+                        view.update_dismissed = false;
+                        view.update_anim_rev = view.update_anim_rev.wrapping_add(1);
+                    }
+                    Ok(None) => {
+                        if manual {
+                            view.show_toast(
+                                format!(
+                                    "You're up to date (v{})",
+                                    crate::updater::CURRENT_VERSION
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            view.show_toast(e, true, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        self.update_downloading = true;
+        self.show_toast(format!("Downloading Loom v{}...", info.version), false, cx);
+        cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::updater::download_and_launch_installer(&info) });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_downloading = false;
+                match res {
+                    Ok(_) => {
+                        view.show_toast("Launching installer...", false, cx);
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        view.show_toast(e, true, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn my_connect_device_id(&self) -> Option<&str> {
+        self.connect_client.as_ref().map(|c| c.device_id.as_str())
+    }
+
+    pub(super) fn my_connect_device_name(&self) -> String {
+        self.connect_client
+            .as_ref()
+            .map(|c| c.device_name.clone())
+            .unwrap_or_else(|| "Windows • Loom Desktop".to_string())
+    }
+
+    pub(super) fn toggle_connect_picker(&mut self, cx: &mut Context<Self>) {
+        self.connect_picker_open = !self.connect_picker_open;
+        if self.connect_picker_open {
+            self.tray_open = false;
+            self.connect_picker_rev = self.connect_picker_rev.wrapping_add(1);
+            self.refresh_connect_devices(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn remote_target_device_name(&self) -> Option<String> {
+        let tid = self.remote_target_id.as_deref()?;
+        self.connect_devices
+            .iter()
+            .find(|d| d.device_id == tid)
+            .map(|d| d.device_name.clone())
+            .or_else(|| Some("Another device".to_string()))
+    }
+
+    pub(super) fn broadcast_connect_state(&mut self) {
+        // Never overwrite the active remote device's state while we are only acting as a remote controller!
+        if self.remote_target_id.is_some() {
+            return;
+        }
+        let Some(client) = &self.connect_client else {
+            return;
+        };
+        let duration_ms = self
+            .current_track
+            .as_ref()
+            .map(|t| t.duration_ms)
+            .unwrap_or(0);
+        let state = crate::connect::ConnectPlaybackState {
+            track: self.current_track.clone(),
+            is_playing: self.is_playing,
+            position_ms: self.position_ms,
+            duration_ms,
+            volume: if self.muted { 0.0 } else { self.volume },
+            shuffle: self.shuffle,
+            repeat: self.repeat,
+        };
+        client.send_state_sync(&state);
+        self.last_connect_sync = Instant::now();
+    }
+
+    pub(super) fn select_connect_device(
+        &mut self,
+        target_device_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let my_id = self.my_connect_device_id().map(String::from);
+        let is_me = my_id.as_deref() == Some(target_device_id.as_str());
+        self.connect_picker_open = false;
+
+        if is_me {
+            // Pull playback back to THIS PC!
+            let was_remote = self.remote_target_id.is_some();
+            self.remote_target_id = None;
+            let token = self.token.clone();
+            let target_c = target_device_id.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = crate::connect::transfer_playback_rest(&token, &target_c, true);
+                })
+                .detach();
+
+            if was_remote {
+                let resume_track = self
+                    .remote_playback
+                    .as_ref()
+                    .and_then(|rp| rp.track.clone())
+                    .or_else(|| self.current_track.clone());
+                let resume_pos = self
+                    .remote_playback
+                    .as_ref()
+                    .map(|rp| rp.position_ms)
+                    .unwrap_or(self.position_ms);
+                if let Some(tr) = resume_track {
+                    let same_loaded = self.audio.has_track()
+                        && self.current_track.as_ref().map(|c| c.id.as_str())
+                            == Some(tr.id.as_str());
+                    if same_loaded {
+                        self.audio.seek(resume_pos);
+                        self.position_ms = resume_pos;
+                        self.display_pos_ms = resume_pos as f64;
+                        self.audio.play();
+                        self.is_playing = true;
+                        self.last_tick = Instant::now();
+                        self.sync_system_media();
+                        self.broadcast_connect_state();
+                    } else {
+                        self.pending_seek_after_load_ms = Some(resume_pos);
+                        self.play_track_local(tr, None, cx);
+                    }
+                    self.show_toast("Listening on this PC", false, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // Switching playback TO another device (e.g. Android phone)!
+        let outgoing_track = self.current_track.clone();
+        let outgoing_pos = self.position_ms;
+        let outgoing_queue: Vec<ApiTrack> = self.queue.iter().take(25).cloned().collect();
+        let target_name = self
+            .connect_devices
+            .iter()
+            .find(|d| d.device_id == target_device_id)
+            .map(|d| d.device_name.clone())
+            .unwrap_or_else(|| "device".to_string());
+
+        // 1. Pause local audio immediately
+        if self.is_playing {
+            self.audio.pause();
+            self.is_playing = false;
+            self.sync_system_media();
+        }
+
+        // 2. Enter Remote Controller Mode for target_device_id
+        self.remote_target_id = Some(target_device_id.clone());
+
+        // 3. Push our current track + exact position + queue directly via WS command so target streams it immediately!
+        if let Some(tr) = outgoing_track {
+            self.send_connect_command(
+                &target_device_id,
+                "play_track",
+                serde_json::json!({
+                    "track": tr,
+                    "queue": outgoing_queue,
+                    "positionMs": outgoing_pos,
+                    "play": true,
+                }),
+            );
+            self.is_playing = true;
+        }
+
+        // 4. Notify server to mark target as active device across all sessions
+        let token = self.token.clone();
+        let target_c = target_device_id.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = crate::connect::transfer_playback_rest(&token, &target_c, true);
+            })
+            .detach();
+
+        self.show_toast(format!("Listening on {target_name}"), false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn send_connect_command(
+        &self,
+        target_device_id: &str,
+        command: &str,
+        payload: serde_json::Value,
+    ) {
+        if let Some(client) = &self.connect_client {
+            client.send_command(target_device_id, command, payload);
+        }
+    }
+
+    pub(super) fn refresh_connect_devices(&mut self, cx: &mut Context<Self>) {
+        let token = self.token.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { api::fetch_connect_devices(&token) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(devs) = res {
+                    view.connect_devices = devs;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_connect_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let events = self
+            .connect_client
+            .as_ref()
+            .map(|c| c.poll_events())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        let my_id = self.my_connect_device_id().map(String::from);
+        for ev in events {
+            match ev {
+                crate::connect::ConnectEvent::Connected => {
+                    self.connect_online = true;
+                    if self.current_track.is_some() {
+                        self.broadcast_connect_state();
+                    }
+                }
+                crate::connect::ConnectEvent::Disconnected => {
+                    self.connect_online = false;
+                }
+                crate::connect::ConnectEvent::DevicesUpdated(devs) => {
+                    if let Some(tid) = self.remote_target_id.clone() {
+                        if !devs.iter().any(|d| d.device_id == tid) {
+                            self.remote_target_id = None;
+                            self.is_playing = false;
+                            self.show_toast("Remote device disconnected", false, cx);
+                        }
+                    }
+                    self.connect_devices = devs;
+                }
+                crate::connect::ConnectEvent::StateSync {
+                    from_device_id,
+                    state,
+                } => {
+                    if let Some(t) = &state.track {
+                        if let Some(u) = &t.cover_url {
+                            self.ensure_image_loaded(u, false, cx);
+                        }
+                    }
+                    // If we are controlling this device, mirror its live track, progress, and play state!
+                    if self.remote_target_id.as_deref() == Some(from_device_id.as_str()) {
+                        if let Some(rem_track) = state.track.clone() {
+                            let track_changed = self
+                                .current_track
+                                .as_ref()
+                                .map(|c| c.id != rem_track.id)
+                                .unwrap_or(true);
+                            if track_changed {
+                                if let Some(u) = &rem_track.cover_url {
+                                    self.ensure_image_loaded(u, true, cx);
+                                }
+                                self.current_track = Some(rem_track.clone());
+                                self.fetch_lyrics_for(&rem_track, cx);
+                            }
+                        }
+                        self.is_playing = state.is_playing;
+                        if !self.seeking {
+                            self.position_ms = state.position_ms;
+                            self.display_pos_ms = state.position_ms as f64;
+                        }
+                        self.shuffle = state.shuffle;
+                        self.repeat = state.repeat;
+                        self.last_tick = Instant::now();
+                    }
+                    self.remote_playback = Some(state);
+                }
+                crate::connect::ConnectEvent::TransferPlayback {
+                    target_device_id,
+                    play,
+                    devices,
+                } => {
+                    self.connect_devices = devices;
+                    if my_id.as_deref() == Some(target_device_id.as_str()) {
+                        self.remote_target_id = None;
+                        // If we aren't already loading a transferred track, resume from remote_playback
+                        if !self.audio_loading {
+                            if let Some(rp) = self.remote_playback.clone() {
+                                if let Some(remote_track) = rp.track {
+                                    let same_track = self
+                                        .current_track
+                                        .as_ref()
+                                        .map(|c| c.id == remote_track.id)
+                                        .unwrap_or(false);
+                                    if same_track && self.audio.has_track() {
+                                        self.position_ms = rp.position_ms;
+                                        self.display_pos_ms = rp.position_ms as f64;
+                                        self.audio.seek(rp.position_ms);
+                                        if play && !self.is_playing {
+                                            self.audio.play();
+                                            self.is_playing = true;
+                                            self.last_tick = Instant::now();
+                                            self.sync_system_media();
+                                        }
+                                        self.broadcast_connect_state();
+                                    } else {
+                                        self.pending_seek_after_load_ms = Some(rp.position_ms);
+                                        self.play_track_local(remote_track, None, cx);
+                                    }
+                                    self.show_toast("Playback transferred here", false, cx);
+                                } else if play && !self.is_playing {
+                                    self.toggle_play_pause(cx);
+                                }
+                            } else if play && !self.is_playing {
+                                self.toggle_play_pause(cx);
+                            }
+                        }
+                    } else {
+                        // Playback moved to another device: pause local audio & follow that device as remote controller!
+                        if self.is_playing && self.audio.has_track() {
+                            self.audio.pause();
+                            self.is_playing = false;
+                            self.sync_system_media();
+                        }
+                        self.remote_target_id = Some(target_device_id);
+                    }
+                }
+                crate::connect::ConnectEvent::Command { command, payload } => {
+                    match command.as_str() {
+                        "play_track" => {
+                            self.remote_target_id = None;
+                            if let Some(track_val) = payload.get("track") {
+                                if let Ok(track) =
+                                    serde_json::from_value::<ApiTrack>(track_val.clone())
+                                {
+                                    let new_q = payload.get("queue").and_then(|qv| {
+                                        serde_json::from_value::<Vec<ApiTrack>>(qv.clone()).ok()
+                                    });
+                                    let pos_ms = payload
+                                        .get("positionMs")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    self.pending_seek_after_load_ms =
+                                        if pos_ms > 1200 { Some(pos_ms) } else { None };
+                                    self.play_track_local(track, new_q, cx);
+                                }
+                            }
+                        }
+                        "play" => {
+                            self.remote_target_id = None;
+                            if !self.is_playing {
+                                self.toggle_play_pause(cx);
+                            }
+                        }
+                        "pause" => {
+                            if self.is_playing {
+                                self.audio.pause();
+                                self.is_playing = false;
+                                self.sync_system_media();
+                                self.broadcast_connect_state();
+                            }
+                        }
+                        "next" => {
+                            self.remote_target_id = None;
+                            self.play_next(cx);
+                        }
+                        "prev" => {
+                            self.remote_target_id = None;
+                            self.play_prev(cx);
+                        }
+                        "seek" => {
+                            if let Some(ms) = payload.get("positionMs").and_then(|v| v.as_u64()) {
+                                self.position_ms = ms;
+                                self.display_pos_ms = ms as f64;
+                                self.lyrics_wave_line = None;
+                                self.audio.seek(ms);
+                                self.last_tick = Instant::now();
+                                self.broadcast_connect_state();
+                            }
+                        }
+                        "volume" => {
+                            if let Some(v) = payload.get("volume").and_then(|v| v.as_f64()) {
+                                let clamped = (v as f32).clamp(0.0, 1.0);
+                                self.volume = clamped;
+                                self.muted = clamped <= 0.005;
+                                self.audio.set_volume(if self.muted { 0.0 } else { clamped });
+                                self.broadcast_connect_state();
+                            }
+                        }
+                        "shuffle" => {
+                            self.shuffle = payload
+                                .get("enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(!self.shuffle);
+                            self.broadcast_connect_state();
+                        }
+                        "repeat" => {
+                            self.repeat = payload
+                                .get("enabled")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(!self.repeat);
+                            self.broadcast_connect_state();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn sync_window_chrome_for_lyrics(&self, cx: &mut Context<Self>) {
-        let dark_chrome =
-            self.lyrics_open || (self.visual_open && !self.visual_lyrics_mode.is_light_canvas());
+        let dark_chrome = if self.visual_open {
+            !self.visual_lyrics_mode.is_light_canvas()
+        } else if self.lyrics_open {
+            true
+        } else {
+            crate::theme::is_dark_mode()
+        };
         self.window_chrome
             .update(cx, |wc, cx| wc.set_dark(dark_chrome, cx));
     }
@@ -742,7 +1234,23 @@ impl HomeView {
                 }
 
                 let mut needs_redraw = view.lyrics_open || view.visual_open;
-                if view.is_playing && !view.seeking && view.audio.has_track() {
+                if view.poll_connect_events(cx) {
+                    needs_redraw = true;
+                }
+                if view.is_playing && !view.seeking && view.remote_target_id.is_some() {
+                    // Smoothly advance mirrored progress bar while controlling a remote device!
+                    let dur = view
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.duration_ms)
+                        .unwrap_or(0);
+                    view.display_pos_ms += dt_ms;
+                    if dur > 0 && view.display_pos_ms > dur as f64 {
+                        view.display_pos_ms = dur as f64;
+                    }
+                    view.position_ms = view.display_pos_ms.max(0.0) as u64;
+                    needs_redraw = true;
+                } else if view.is_playing && !view.seeking && view.audio.has_track() {
                     view.display_pos_ms += dt_ms * (view.fx_speed as f64);
                     let hw_ms = view.audio.position_ms() as f64;
                     let diff = hw_ms - view.display_pos_ms;
@@ -752,6 +1260,11 @@ impl HomeView {
                         view.display_pos_ms += diff * 0.05;
                     }
                     view.position_ms = view.display_pos_ms.max(0.0) as u64;
+                    if view.connect_online
+                        && view.last_connect_sync.elapsed() >= Duration::from_millis(2000)
+                    {
+                        view.broadcast_connect_state();
+                    }
                     needs_redraw = true;
                 }
 

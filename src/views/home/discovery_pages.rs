@@ -74,17 +74,25 @@ impl HomeView {
                             .rounded(px(24.0))
                             .object_fit(ObjectFit::Cover),
                     )
-                    // Clean white studio veil so dark display typography pops sharply
+                    // Clean adaptive studio veil so display typography pops sharply in Light & Dark mode
                     .child(
                         div()
                             .absolute()
                             .inset_0()
                             .rounded(px(24.0))
-                            .bg(linear_gradient(
-                                105.0,
-                                linear_color_stop(color_alpha(0xFFFFFFF0), 0.0),
-                                linear_color_stop(color_alpha(0xFFF6F0CC), 1.0),
-                            )),
+                            .bg(if crate::theme::is_dark_mode() {
+                                linear_gradient(
+                                    105.0,
+                                    linear_color_stop(color_alpha(0x14141CF2), 0.0),
+                                    linear_color_stop(color_alpha(0x201A26D4), 1.0),
+                                )
+                            } else {
+                                linear_gradient(
+                                    105.0,
+                                    linear_color_stop(color_alpha(0xFFFFFFF0), 0.0),
+                                    linear_color_stop(color_alpha(0xFFF6F0CC), 1.0),
+                                )
+                            }),
                     )
                     .child(
                         div()

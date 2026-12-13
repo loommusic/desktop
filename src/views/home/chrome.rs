@@ -265,18 +265,26 @@ impl HomeView {
             .h(px(38.0))
             .px(px(14.0))
             .rounded(px(12.0))
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(color(BG_WHITE), 0.0),
-                linear_color_stop(color(0xF5F5F8), 1.0),
-            ))
+            .bg(if crate::theme::is_dark_mode() {
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(color(BG_SUBTLE), 0.0),
+                    linear_color_stop(color(BG_ALABASTER), 1.0),
+                )
+            } else {
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(color(BG_WHITE), 0.0),
+                    linear_color_stop(color(0xF5F5F8), 1.0),
+                )
+            })
             .border_1()
             .border_color(color(BORDER_DEFAULT))
             .shadow(vec![
                 make_inset_shadow(0xFFFFFF, 0.9, 1.0, 2.0),
                 make_shadow(0x111114, 0.04, 1.5, 4.0),
             ])
-            .hover(|s| s.bg(color(BG_SUBTLE)).border_color(color(0xD0D0DA)))
+            .hover(|s| s.bg(color(BG_HOVER)).border_color(color(0xD0D0DA)))
             .active(|s| s.opacity(0.92))
             .flex()
             .flex_row()
@@ -1739,6 +1747,9 @@ impl HomeView {
         let seek_active = self.seek_hover || self.seeking;
         let vol_active = self.vol_hover || self.dragging_volume;
         let queue_open = self.queue_open;
+        let remote_name = self.remote_target_device_name();
+        let connect_open = self.connect_picker_open;
+        let has_other_devices = self.connect_devices.len() > 1;
 
         div()
             .w_full()
@@ -1747,6 +1758,58 @@ impl HomeView {
             .px(px(14.0))
             .pt(px(4.0))
             .pb(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            // Spotify-Connect style active remote playback banner ("Listening on <Device>")
+            .when_some(remote_name, |d, rname| {
+                d.child(
+                    div()
+                        .id("player-remote-banner")
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(color(BRAND_PRIMARY))
+                        .hover(|s| s.bg(color(BRAND_HOVER)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                            this.toggle_connect_picker(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    svg()
+                                        .path("icons/devices.svg")
+                                        .size(px(13.5))
+                                        .text_color(color(TEXT_ON_BRAND)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(color(TEXT_ON_BRAND))
+                                        .child(format!("Listening on {rname}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(TEXT_ON_BRAND))
+                                .opacity(0.9)
+                                .child("Switch device"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .h(px(72.0))
@@ -1895,6 +1958,15 @@ impl HomeView {
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.shuffle = !this.shuffle;
+                                                if let Some(tid) = this.remote_target_id.clone() {
+                                                    this.send_connect_command(
+                                                        &tid,
+                                                        "shuffle",
+                                                        serde_json::json!({ "enabled": this.shuffle }),
+                                                    );
+                                                } else {
+                                                    this.broadcast_connect_state();
+                                                }
                                                 cx.notify();
                                             }))
                                             .child(
@@ -2008,6 +2080,15 @@ impl HomeView {
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _ev, _win, cx| {
                                                 this.repeat = !this.repeat;
+                                                if let Some(tid) = this.remote_target_id.clone() {
+                                                    this.send_connect_command(
+                                                        &tid,
+                                                        "repeat",
+                                                        serde_json::json!({ "enabled": this.repeat }),
+                                                    );
+                                                } else {
+                                                    this.broadcast_connect_state();
+                                                }
                                                 cx.notify();
                                             }))
                                             .child(
@@ -2266,6 +2347,59 @@ impl HomeView {
                                             }),
                                     ),
                             )
+                            // Loom Connect Device Picker Button (Spotify-Connect style!)
+                            .child({
+                                let is_remote = self.remote_target_id.is_some();
+                                div()
+                                    .id("player-connect-toggle")
+                                    .relative()
+                                    .size(px(32.0))
+                                    .rounded(px(9.0))
+                                    .bg(if connect_open || is_remote {
+                                        color(BRAND_TINT)
+                                    } else {
+                                        color_alpha(0x00000000)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if connect_open || is_remote {
+                                            color(BRAND_TINT)
+                                        } else {
+                                            color(0xEAEAF2)
+                                        })
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.toggle_connect_picker(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/devices.svg")
+                                            .size(px(16.0))
+                                            .text_color(if connect_open || is_remote {
+                                                color(BRAND_PRIMARY)
+                                            } else {
+                                                color(TEXT_SECONDARY)
+                                            }),
+                                    )
+                                    .when(is_remote || has_other_devices, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(4.0))
+                                                .right(px(4.0))
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(if is_remote {
+                                                    color(BRAND_PRIMARY)
+                                                } else {
+                                                    color(SUCCESS)
+                                                }),
+                                        )
+                                    })
+                            })
                             .child(
                                 div()
                                     .id("player-mute-btn")
@@ -2388,6 +2522,337 @@ impl HomeView {
                                             .text_color(color(TEXT_SECONDARY)),
                                     ),
                             ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_connect_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rev = self.connect_picker_rev;
+        let my_id = self.my_connect_device_id().map(String::from);
+        let my_name = self.my_connect_device_name();
+        let active_id = self.remote_target_id.clone().or_else(|| my_id.clone());
+        let other_devices: Vec<ApiConnectDevice> = self
+            .connect_devices
+            .iter()
+            .filter(|d| my_id.as_deref() != Some(d.device_id.as_str()))
+            .cloned()
+            .collect();
+        let this_is_active = self.remote_target_id.is_none();
+
+        div()
+            .id("connect-popover-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    this.connect_picker_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("connect-popover-card")
+                    .absolute()
+                    .right(px(28.0))
+                    .bottom(px(96.0))
+                    .w(px(312.0))
+                    .p(px(16.0))
+                    .rounded(px(18.0))
+                    .bg(color(BG_WHITE))
+                    .border_1()
+                    .border_color(color(BORDER_DEFAULT))
+                    .shadow(vec![make_shadow(0x111114, 0.22, 12.0, 32.0)])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        svg()
+                                            .path("icons/devices.svg")
+                                            .size(px(16.0))
+                                            .text_color(color(BRAND_PRIMARY)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_DISPLAY)
+                                            .text_size(px(15.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(color(TEXT_PRIMARY))
+                                            .child("Connect to a device"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .rounded_full()
+                                    .bg(if self.connect_online {
+                                        color(SUCCESS)
+                                    } else {
+                                        color(TEXT_MUTED)
+                                    }),
+                            ),
+                    )
+                    // Current Device (This PC)
+                    .child({
+                        let mid = my_id.clone().unwrap_or_default();
+                        div()
+                            .id("connect-pick-self")
+                            .p(px(11.0))
+                            .rounded(px(13.0))
+                            .bg(if this_is_active {
+                                color(BRAND_TINT)
+                            } else {
+                                color(BG_ALABASTER)
+                            })
+                            .border_1()
+                            .border_color(if this_is_active {
+                                color(BRAND_PRIMARY)
+                            } else {
+                                color(BORDER_SUBTLE)
+                            })
+                            .hover(|s| {
+                                if this_is_active {
+                                    s
+                                } else {
+                                    s.bg(color(BG_SUBTLE))
+                                }
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                if !mid.is_empty() {
+                                    this.select_connect_device(mid.clone(), cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .size(px(34.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(9.0))
+                                            .bg(if this_is_active {
+                                                color(BRAND_PRIMARY)
+                                            } else {
+                                                color(BG_SUBTLE)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                svg()
+                                                    .path("icons/devices.svg")
+                                                    .size(px(16.0))
+                                                    .text_color(if this_is_active {
+                                                        color(TEXT_ON_BRAND)
+                                                    } else {
+                                                        color(TEXT_SECONDARY)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if this_is_active {
+                                                        color(BRAND_PRIMARY)
+                                                    } else {
+                                                        color(TEXT_PRIMARY)
+                                                    })
+                                                    .child("This computer"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_size(px(11.0))
+                                                    .text_color(color(TEXT_MUTED))
+                                                    .child(my_name),
+                                            ),
+                                    ),
+                            )
+                            .when(this_is_active, |d| {
+                                d.child(
+                                    svg()
+                                        .path("icons/check.svg")
+                                        .size(px(14.0))
+                                        .text_color(color(BRAND_PRIMARY)),
+                                )
+                            })
+                    })
+                    // Other Online Devices
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color(TEXT_MUTED))
+                            .child("SELECT ANOTHER DEVICE"),
+                    )
+                    .child(if other_devices.is_empty() {
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(12.0))
+                            .bg(color(BG_ALABASTER))
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_MUTED))
+                            .child("Open Loom on your phone or another PC to stream & control it from here.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(other_devices.into_iter().enumerate().map(|(i, dev)| {
+                                let is_selected =
+                                    active_id.as_deref() == Some(dev.device_id.as_str());
+                                let dev_id = dev.device_id.clone();
+                                div()
+                                    .id(ElementId::Name(format!("connect-pick-{i}").into()))
+                                    .p(px(10.0))
+                                    .rounded(px(12.0))
+                                    .bg(if is_selected {
+                                        color(BRAND_TINT)
+                                    } else {
+                                        color(BG_ALABASTER)
+                                    })
+                                    .border_1()
+                                    .border_color(if is_selected {
+                                        color(BRAND_PRIMARY)
+                                    } else {
+                                        color(BORDER_SUBTLE)
+                                    })
+                                    .hover(|s| {
+                                        if is_selected {
+                                            s
+                                        } else {
+                                            s.bg(color(BG_SUBTLE))
+                                        }
+                                    })
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        this.select_connect_device(dev_id.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .size(px(32.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(9.0))
+                                                    .bg(if is_selected {
+                                                        color(BRAND_PRIMARY)
+                                                    } else {
+                                                        color(BG_SUBTLE)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/devices.svg")
+                                                            .size(px(15.0))
+                                                            .text_color(if is_selected {
+                                                                color(TEXT_ON_BRAND)
+                                                            } else {
+                                                                color(TEXT_SECONDARY)
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(if is_selected {
+                                                                color(BRAND_PRIMARY)
+                                                            } else {
+                                                                color(TEXT_PRIMARY)
+                                                            })
+                                                            .child(dev.device_name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(color(TEXT_MUTED))
+                                                            .child(dev.device_type),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(is_selected, |d| {
+                                        d.child(
+                                            svg()
+                                                .path("icons/check.svg")
+                                                .size(px(14.0))
+                                                .text_color(color(BRAND_PRIMARY)),
+                                        )
+                                    })
+                            }))
+                            .into_any_element()
+                    })
+                    .with_animation(
+                        ElementId::Name(format!("connect-pop-{rev}").into()),
+                        Animation::new(Duration::from_millis(160)),
+                        |el, delta| {
+                            let ease = 1.0 - (1.0 - delta).powi(3);
+                            el.opacity(ease).mb(px((1.0 - ease) * -8.0))
+                        },
                     ),
             )
     }

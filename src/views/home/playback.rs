@@ -536,6 +536,46 @@ impl HomeView {
         new_queue: Option<Vec<ApiTrack>>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(target_id) = self.remote_target_id.clone() {
+            if let Some(q) = &new_queue {
+                self.queue = q.clone();
+            }
+            if let Some(url) = &track.cover_url {
+                self.ensure_image_loaded(url, true, cx);
+            }
+            let send_q: Vec<ApiTrack> = new_queue
+                .unwrap_or_else(|| self.queue.clone())
+                .into_iter()
+                .take(25)
+                .collect();
+            self.current_track = Some(track.clone());
+            self.is_playing = true;
+            self.position_ms = 0;
+            self.display_pos_ms = 0.0;
+            self.last_tick = Instant::now();
+            self.fetch_lyrics_for(&track, cx);
+            self.send_connect_command(
+                &target_id,
+                "play_track",
+                serde_json::json!({
+                    "track": track,
+                    "queue": send_q,
+                    "positionMs": 0,
+                    "play": true,
+                }),
+            );
+            cx.notify();
+            return;
+        }
+        self.play_track_local(track, new_queue, cx);
+    }
+
+    pub(super) fn play_track_local(
+        &mut self,
+        track: ApiTrack,
+        new_queue: Option<Vec<ApiTrack>>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(q) = new_queue {
             self.queue = q;
         }
@@ -643,10 +683,18 @@ impl HomeView {
                         }
                         view.audio.load_and_play(bytes, volume);
                         view.is_playing = true;
-                        view.position_ms = 0;
-                        view.display_pos_ms = 0.0;
+                        let resume_ms = view.pending_seek_after_load_ms.take().unwrap_or(0);
+                        if resume_ms > 1200 {
+                            view.audio.seek(resume_ms);
+                            view.position_ms = resume_ms;
+                            view.display_pos_ms = resume_ms as f64;
+                        } else {
+                            view.position_ms = 0;
+                            view.display_pos_ms = 0.0;
+                        }
                         view.last_tick = Instant::now();
                         view.sync_system_media();
+                        view.broadcast_connect_state();
 
                         if !track_for_history.id.starts_with("yt:") {
                             cx.background_executor()
@@ -837,6 +885,10 @@ impl HomeView {
     }
 
     pub(super) fn play_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(target_id) = self.remote_target_id.clone() {
+            self.send_connect_command(&target_id, "next", serde_json::json!({}));
+            return;
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -862,6 +914,10 @@ impl HomeView {
     }
 
     pub(super) fn play_prev(&mut self, cx: &mut Context<Self>) {
+        if let Some(target_id) = self.remote_target_id.clone() {
+            self.send_connect_command(&target_id, "prev", serde_json::json!({}));
+            return;
+        }
         if self.position_ms > 3000 {
             self.position_ms = 0;
             self.display_pos_ms = 0.0;
@@ -886,6 +942,14 @@ impl HomeView {
     }
 
     pub(super) fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(target_id) = self.remote_target_id.clone() {
+            let cmd = if self.is_playing { "pause" } else { "play" };
+            self.is_playing = !self.is_playing;
+            self.last_tick = Instant::now();
+            self.send_connect_command(&target_id, cmd, serde_json::json!({}));
+            cx.notify();
+            return;
+        }
         if self.audio_loading {
             return;
         }
@@ -896,12 +960,14 @@ impl HomeView {
                 self.audio.pause();
                 self.is_playing = false;
                 self.sync_system_media();
+                self.broadcast_connect_state();
                 cx.notify();
             } else {
                 self.audio.play();
                 self.is_playing = true;
                 self.last_tick = Instant::now();
                 self.sync_system_media();
+                self.broadcast_connect_state();
                 cx.notify();
             }
         }
@@ -948,7 +1014,16 @@ impl HomeView {
             self.position_ms = target_ms;
             self.display_pos_ms = target_ms as f64;
             self.lyrics_wave_line = None;
-            self.audio.seek(target_ms);
+            if let Some(target_id) = self.remote_target_id.clone() {
+                self.send_connect_command(
+                    &target_id,
+                    "seek",
+                    serde_json::json!({ "positionMs": target_ms }),
+                );
+            } else {
+                self.audio.seek(target_ms);
+                self.broadcast_connect_state();
+            }
             self.last_tick = Instant::now();
             cx.notify();
         }
@@ -970,7 +1045,15 @@ impl HomeView {
         if frac > 0.02 {
             self.last_volume = frac;
         }
-        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        if let Some(target_id) = self.remote_target_id.clone() {
+            self.send_connect_command(
+                &target_id,
+                "volume",
+                serde_json::json!({ "volume": if self.muted { 0.0 } else { self.volume } }),
+            );
+        } else {
+            self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        }
         cx.notify();
     }
 
@@ -983,7 +1066,15 @@ impl HomeView {
             self.muted = true;
             self.volume = 0.0;
         }
-        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        if let Some(target_id) = self.remote_target_id.clone() {
+            self.send_connect_command(
+                &target_id,
+                "volume",
+                serde_json::json!({ "volume": if self.muted { 0.0 } else { self.volume } }),
+            );
+        } else {
+            self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        }
         cx.notify();
     }
 

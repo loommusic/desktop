@@ -43,12 +43,12 @@ impl HomeView {
             color_alpha(0xFFFFFF1E)
         };
         let hud_text = if light {
-            color(TEXT_PRIMARY)
+            crate::theme::raw_color(0x111114)
         } else {
             color(TEXT_ON_BRAND)
         };
         let hud_muted = if light {
-            color(TEXT_SECONDARY)
+            crate::theme::raw_color(0x55555E)
         } else {
             color_alpha(0xFFFFFF99)
         };
@@ -675,7 +675,9 @@ impl HomeView {
                                                                 "icons/play.svg"
                                                             })
                                                             .size(px(m.ctrl_icon_sz))
-                                                            .text_color(color(0x111114)),
+                                                            .text_color(crate::theme::raw_color(
+                                                                0x111114,
+                                                            )),
                                                     ),
                                             )
                                             .child(
@@ -1133,7 +1135,11 @@ impl HomeView {
                                                                         .font_weight(
                                                                             gpui::FontWeight::BOLD,
                                                                         )
-                                                                        .text_color(color(0xFFFFFF))
+                                                                        .text_color(
+                                                                            crate::theme::raw_color(
+                                                                                0xFFFFFF,
+                                                                            ),
+                                                                        )
                                                                         .child(w)
                                                                 },
                                                             ))

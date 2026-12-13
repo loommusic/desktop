@@ -26,7 +26,13 @@ pub struct LoomApp {
 
 impl LoomApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let window_chrome = cx.new(WindowChrome::new);
+        let window_chrome = cx.new(|cx| {
+            let mut wc = WindowChrome::new(cx);
+            if crate::theme::is_dark_mode() {
+                wc.set_dark(true, cx);
+            }
+            wc
+        });
         let auth_view = cx.new(AuthView::new);
 
         cx.subscribe(&auth_view, |this, _view, event, cx| match event {

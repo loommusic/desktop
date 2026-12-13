@@ -101,18 +101,18 @@ impl SearchTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     Account,
+    Appearance,
     Playback,
     Integrations,
-    Devices,
 }
 
 impl SettingsSection {
     fn index(self) -> usize {
         match self {
             SettingsSection::Account => 0,
-            SettingsSection::Playback => 1,
-            SettingsSection::Integrations => 2,
-            SettingsSection::Devices => 3,
+            SettingsSection::Appearance => 1,
+            SettingsSection::Playback => 2,
+            SettingsSection::Integrations => 3,
         }
     }
 }
@@ -245,6 +245,14 @@ pub struct HomeView {
     avatar_uploading: bool,
     oauth_accounts: Vec<ApiOAuthAccount>,
     connect_devices: Vec<ApiConnectDevice>,
+    connect_client: Option<crate::connect::LoomConnectClient>,
+    connect_online: bool,
+    remote_target_id: Option<String>,
+    connect_picker_open: bool,
+    connect_picker_rev: u64,
+    remote_playback: Option<crate::connect::ConnectPlaybackState>,
+    last_connect_sync: Instant,
+    pending_seek_after_load_ms: Option<u64>,
 
     // Native Audio Player, Windows SMTC Media Keys & 120fps Lyrics
     audio: AudioEngine,
@@ -290,6 +298,13 @@ pub struct HomeView {
     image_cache: HashMap<String, Arc<Image>>,
     ambient_cache: HashMap<String, AmbientScene>,
     image_inflight: HashSet<String>,
+
+    // Auto-Updater (GitHub Releases)
+    available_update: Option<crate::updater::UpdateInfo>,
+    update_dismissed: bool,
+    update_checking: bool,
+    update_downloading: bool,
+    update_anim_rev: u64,
 
     // Toast notification
     toast: Option<(String, bool)>,
@@ -359,7 +374,13 @@ impl EventEmitter<HomeViewEvent> for HomeView {}
 
 impl HomeView {
     pub fn new(token: String, user: UserProfile, cx: &mut Context<Self>) -> Self {
-        let window_chrome = cx.new(WindowChrome::new_inline);
+        let window_chrome = cx.new(|cx| {
+            let mut wc = WindowChrome::new_inline(cx);
+            if crate::theme::is_dark_mode() {
+                wc.set_dark(true, cx);
+            }
+            wc
+        });
         let search_input = cx.new(|cx| {
             TextInput::new(
                 "search-input",
@@ -416,6 +437,8 @@ impl HomeView {
             .as_ref()
             .and_then(|p| p.audio_quality.clone())
             .unwrap_or_else(|| "high".to_string());
+
+        let connect_client = Some(crate::connect::LoomConnectClient::start(token.clone()));
 
         let mut this = Self {
             token,
@@ -476,6 +499,14 @@ impl HomeView {
             avatar_uploading: false,
             oauth_accounts: Vec::new(),
             connect_devices: Vec::new(),
+            connect_client,
+            connect_online: false,
+            remote_target_id: None,
+            connect_picker_open: false,
+            connect_picker_rev: 0,
+            remote_playback: None,
+            last_connect_sync: Instant::now(),
+            pending_seek_after_load_ms: None,
             audio: AudioEngine::new(),
             media_bridge: None,
             audio_loading: false,
@@ -517,6 +548,11 @@ impl HomeView {
             image_cache: HashMap::new(),
             ambient_cache: HashMap::new(),
             image_inflight: HashSet::new(),
+            available_update: None,
+            update_dismissed: false,
+            update_checking: false,
+            update_downloading: false,
+            update_anim_rev: 0,
             toast: None,
             tray_open: false,
             tray_anim_rev: 0,
@@ -555,10 +591,16 @@ impl HomeView {
         this.ensure_user_avatar_loaded(cx);
         this.load_initial_data(cx);
         this.start_playback_ticker(cx);
+        this.check_for_updates(false, cx);
         this
     }
 
     pub fn set_session(&mut self, token: String, user: UserProfile, cx: &mut Context<Self>) {
+        if let Some(old) = self.connect_client.take() {
+            old.shutdown();
+        }
+        self.connect_client = Some(crate::connect::LoomConnectClient::start(token.clone()));
+        self.connect_online = false;
         self.token = token;
         self.user = user;
         self.sync_settings_inputs(cx);
@@ -726,10 +768,174 @@ impl Render for HomeView {
             .when(self.tray_open && !self.lyrics_open && !self.visual_open, |d| {
                 d.child(self.render_tools_tray_popover(cx))
             })
+            // Spotify-Connect Style Floating Device Picker Popover
+            .when(
+                self.connect_picker_open && !self.lyrics_open && !self.visual_open,
+                |d| d.child(self.render_connect_popover(cx)),
+            )
             // Right-Click Floating Context Menu
             .when_some(self.context_menu.clone(), |d, menu| {
                 d.child(self.render_context_menu(menu, cx))
             })
+            // Animated Update Available Notification Prompt (GitHub Releases)
+            .when_some(
+                self.available_update
+                    .clone()
+                    .filter(|_| !self.update_dismissed),
+                |d, upd| {
+                    let rev = self.update_anim_rev;
+                    let downloading = self.update_downloading;
+                    let ver = upd.version.clone();
+                    let notes = if upd.release_notes.is_empty() {
+                        "A new version of Loom Desktop is ready to install.".to_string()
+                    } else {
+                        upd.release_notes.clone()
+                    };
+                    d.child(
+                        div()
+                            .id("update-avail-popup")
+                            .absolute()
+                            .bottom(px(98.0))
+                            .right(px(24.0))
+                            .w(px(368.0))
+                            .p(px(18.0))
+                            .rounded(px(18.0))
+                            .bg(color(BG_WHITE))
+                            .border_1()
+                            .border_color(color(BRAND_PRIMARY))
+                            .shadow(vec![
+                                make_shadow(0x111114, 0.22, 12.0, 32.0),
+                                make_shadow(BRAND_PRIMARY, 0.14, 4.0, 16.0),
+                            ])
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_row()
+                                            .items_start()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .size(px(36.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(10.0))
+                                                    .bg(color(BRAND_TINT))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/import.svg")
+                                                            .size(px(17.0))
+                                                            .text_color(color(BRAND_PRIMARY)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.0))
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_DISPLAY)
+                                                            .text_size(px(15.0))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .child(format!(
+                                                                "Update available • v{ver}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .line_height(px(17.0))
+                                                            .text_color(color(TEXT_SECONDARY))
+                                                            .child(notes),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("update-popup-close")
+                                            .size(px(24.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(7.0))
+                                            .hover(|s| s.bg(color(BG_SUBTLE)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                this.update_dismissed = true;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/x.svg")
+                                                    .size(px(12.0))
+                                                    .text_color(color(TEXT_MUTED)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(
+                                        self.render_secondary_btn(
+                                            "update-later-btn",
+                                            "Later",
+                                            None,
+                                        )
+                                        .h(px(34.0))
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.update_dismissed = true;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        self.render_primary_btn(
+                                            "update-install-btn",
+                                            if downloading {
+                                                "Downloading..."
+                                            } else {
+                                                "Download & Install"
+                                            },
+                                            Some("icons/import.svg"),
+                                        )
+                                        .h(px(34.0))
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.install_available_update(cx);
+                                        })),
+                                    ),
+                            )
+                            .with_animation(
+                                ElementId::Name(format!("upd-pop-{rev}").into()),
+                                Animation::new(Duration::from_millis(240)),
+                                |el, delta| {
+                                    let ease = 1.0 - (1.0 - delta).powi(3);
+                                    el.opacity(ease).mb(px((1.0 - ease) * -14.0))
+                                },
+                            ),
+                    )
+                },
+            )
             // Animated YouTube Reliability Popup when a track skips prematurely
             .when(self.yt_skip_prompt_open && !self.yt_connected, |d| {
                 let rev = self.yt_skip_prompt_rev;

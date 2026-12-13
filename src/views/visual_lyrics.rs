@@ -514,7 +514,7 @@ fn render_tunnel_mode(
                             .line_height(px(font_sz * 1.05))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if lit {
-                                color(0xFFFFFF)
+                                crate::theme::raw_color(0xFFFFFF)
                             } else {
                                 color_alpha(0xFFFFFF80)
                             })
@@ -532,7 +532,7 @@ fn render_tunnel_mode(
                         FontWeight::NORMAL
                     })
                     .text_color(if is_active {
-                        color(0xFFFFFF)
+                        crate::theme::raw_color(0xFFFFFF)
                     } else {
                         color_alpha(0xD8DAE8CC)
                     })
@@ -575,7 +575,7 @@ fn render_tunnel_mode(
                     .top(px(sy - sz * 0.5))
                     .size(px(sz))
                     .rounded_full()
-                    .bg(color(0xFFFFFF))
+                    .bg(crate::theme::raw_color(0xFFFFFF))
                     .opacity(op)
                     .into_any_element(),
             );
@@ -1142,7 +1142,7 @@ pub fn render_mode_preview_swatch(mode: VisualLyricsMode) -> AnyElement {
                     .text_size(px(22.0))
                     .line_height(px(24.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(color(0xFFFFFF))
+                    .text_color(crate::theme::raw_color(0xFFFFFF))
                     .child("grind"),
             )
             .into_any_element(),
@@ -1152,9 +1152,9 @@ pub fn render_mode_preview_swatch(mode: VisualLyricsMode) -> AnyElement {
             .h(px(74.0))
             .rounded(px(11.0))
             .overflow_hidden()
-            .bg(color(0xEFEAE0))
+            .bg(crate::theme::raw_color(0xEFEAE0))
             .border_1()
-            .border_color(color(0xD8D1C2))
+            .border_color(crate::theme::raw_color(0xD8D1C2))
             .child(
                 img("images/book-paper.jpg")
                     .absolute()
