@@ -1,0 +1,1153 @@
+use super::*;
+
+impl HomeView {
+    pub(super) fn open_track_menu(
+        &mut self,
+        track: ApiTrack,
+        pos: gpui::Point<Pixels>,
+        removable_item_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let px_x: f32 = pos.x.into();
+        let px_y: f32 = pos.y.into();
+        let menu_w = 248.0f32;
+        let menu_h = 330.0f32;
+        let clamped_x = px_x.clamp(12.0, (self.viewport_w - menu_w - 14.0).max(12.0));
+        let clamped_y = px_y.clamp(56.0, (self.viewport_h - menu_h - 14.0).max(56.0));
+        self.context_menu_rev = self.context_menu_rev.wrapping_add(1);
+        self.context_menu = Some(TrackContextMenu {
+            track,
+            x: clamped_x,
+            y: clamped_y,
+            removable_item_id,
+            show_playlists: false,
+            rev: self.context_menu_rev,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue_open = !self.queue_open;
+        if self.queue_open {
+            self.queue_anim_rev = self.queue_anim_rev.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn queue_play_next(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let title = track.title.clone();
+        if let Some(cur) = &self.current_track {
+            if let Some(pos) = self.queue.iter().position(|t| t.id == cur.id) {
+                self.queue.insert(pos + 1, track);
+            } else {
+                self.queue.insert(0, track);
+            }
+        } else {
+            self.queue.insert(0, track);
+        }
+        self.show_toast(format!("Playing next: {title}"), false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn queue_add_end(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let title = track.title.clone();
+        self.queue.push(track);
+        self.show_toast(format!("Added \"{title}\" to queue"), false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_from_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.queue.len() {
+            self.queue.remove(idx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_upcoming_queue(&mut self, cx: &mut Context<Self>) {
+        if let Some(cur) = self.current_track.clone() {
+            self.queue = vec![cur];
+        } else {
+            self.queue.clear();
+        }
+        self.show_toast("Cleared upcoming queue", false, cx);
+        cx.notify();
+    }
+
+    /// Plays a searched track immediately and silently fills Up Next with real YouTube Music
+    /// ML similar-style tracks instead of raw search results (e.g. searching "Space Song"
+    /// queues dreamy indie/shoegaze tracks in the same vibe, never 15 remixes of "Space Song").
+    pub(super) fn play_track_with_similar_queue(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let cached_vid = self
+            .video_id_cache
+            .get(&track.id)
+            .cloned()
+            .or_else(|| track.id.strip_prefix("yt:").map(String::from));
+        self.play_track(track.clone(), Some(vec![track.clone()]), cx);
+        let req_id = self.play_request_id;
+
+        let seed_title_norm = track.title.to_lowercase().trim().to_string();
+        let seed_artist_norm = track
+            .artists
+            .first()
+            .map(|a| a.to_lowercase().trim().to_string())
+            .unwrap_or_default();
+        let track_for_seed = track;
+
+        let task = cx.background_executor().spawn(async move {
+            let seed_vid = match cached_vid {
+                Some(v) => v,
+                None => youtube::find_youtube_video_id(&track_for_seed)?,
+            };
+            youtube::fetch_radio_tracks(&seed_vid, 18)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                // Ignore if user already started another track
+                if view.play_request_id != req_id {
+                    return;
+                }
+                if let Ok(items) = res {
+                    let tracks: Vec<ApiTrack> = items.iter().map(|(_, t)| t.clone()).collect();
+                    view.preload_track_covers(&tracks, cx);
+                    for (vid, t) in items {
+                        view.video_id_cache.insert(t.id.clone(), vid);
+                        let t_title = t.title.to_lowercase().trim().to_string();
+                        let t_artist = t
+                            .artists
+                            .first()
+                            .map(|a| a.to_lowercase().trim().to_string())
+                            .unwrap_or_default();
+                        let is_same_as_seed =
+                            t_title == seed_title_norm && t_artist == seed_artist_norm;
+                        let already_queued = view.queue.iter().any(|q| {
+                            q.id == t.id
+                                || (q.title.eq_ignore_ascii_case(&t.title)
+                                    && q.artists.first() == t.artists.first())
+                        });
+                        if !is_same_as_seed && !already_queued {
+                            view.queue.push(t);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn start_track_radio(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let seed_title = track.title.clone();
+        let cached_vid = self
+            .video_id_cache
+            .get(&track.id)
+            .cloned()
+            .or_else(|| track.id.strip_prefix("yt:").map(String::from));
+        self.play_track(track.clone(), Some(vec![track.clone()]), cx);
+        self.show_toast(format!("Starting radio from \"{seed_title}\"..."), false, cx);
+
+        let track_for_seed = track.clone();
+        let task = cx.background_executor().spawn(async move {
+            let seed_vid = match cached_vid {
+                Some(v) => v,
+                None => youtube::find_youtube_video_id(&track_for_seed)?,
+            };
+            youtube::fetch_radio_tracks(&seed_vid, 20)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(items) => {
+                    let tracks: Vec<ApiTrack> = items.iter().map(|(_, t)| t.clone()).collect();
+                    view.preload_track_covers(&tracks, cx);
+                    let mut added = 0usize;
+                    for (vid, t) in items {
+                        view.video_id_cache.insert(t.id.clone(), vid);
+                        if !view.queue.iter().any(|q| q.id == t.id) {
+                            view.queue.push(t);
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        view.show_toast(format!("Radio ready • {added} recommended tracks"), false, cx);
+                    }
+                    cx.notify();
+                }
+                Err(e) => view.show_toast(e, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn play_shuffled(&mut self, tracks: Vec<ApiTrack>, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.shuffle = true;
+        let salt = self.last_tick.elapsed().subsec_nanos() as usize;
+        let start_idx = salt % tracks.len();
+        let first = tracks[start_idx].clone();
+        self.play_track(first, Some(tracks), cx);
+    }
+
+    pub(super) fn sync_system_media(&mut self) {
+        if let Some(bridge) = &mut self.media_bridge {
+            if let Some(cur) = &self.current_track {
+                let artist = cur.artist_line();
+                bridge.set_metadata(
+                    &cur.title,
+                    &artist,
+                    cur.album.as_deref(),
+                    cur.cover_url.as_deref(),
+                    cur.duration_ms,
+                );
+            }
+            bridge.set_playback(self.is_playing);
+        }
+    }
+
+    pub(super) fn add_track_to_specific_playlist(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        track: ApiTrack,
+        cx: &mut Context<Self>,
+    ) {
+        let token = self.token.clone();
+        let tid = track.id.clone();
+        let pid = playlist_id.clone();
+        let pname = playlist_name.clone();
+        let track_cover = track.cover_url.clone();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { api::add_track_to_playlist(&token, &pid, &tid) });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => {
+                    *view.playlist_counts.entry(playlist_id.clone()).or_insert(0) += 1;
+                    if let Some(u) = track_cover {
+                        if !u.is_empty() {
+                            let covers = view.playlist_covers.entry(playlist_id.clone()).or_default();
+                            if covers.len() < 4 && !covers.contains(&u) {
+                                covers.push(u.clone());
+                                view.ensure_image_loaded(&u, false, cx);
+                            }
+                        }
+                    }
+                    if view.active_playlist.as_ref().map(|p| p.id.as_str())
+                        == Some(playlist_id.as_str())
+                    {
+                        view.fetch_playlist_contents(playlist_id, cx);
+                    }
+                    view.show_toast(format!("Added to \"{pname}\""), false, cx);
+                }
+                Err(e) => view.show_toast(e, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn add_track_to_target_playlist(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        if self.playlists.is_empty() {
+            self.show_toast("Create a playlist in Library first", true, cx);
+            return;
+        }
+        let idx = self.add_target_playlist_idx % self.playlists.len();
+        let target = self.playlists[idx].clone();
+        self.add_track_to_specific_playlist(target.id, target.name, track, cx);
+    }
+
+    pub(super) fn start_import_playlist(&mut self, cx: &mut Context<Self>) {
+        let url = self.import_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() || self.import_loading {
+            return;
+        }
+        let custom_name = self.import_name_input.read(cx).value().trim().to_string();
+        self.import_loading = true;
+        self.import_error = None;
+        self.import_job = None;
+        cx.notify();
+
+        let token = self.token.clone();
+        let task = cx.background_executor().spawn(async move {
+            let name_opt = if custom_name.is_empty() {
+                None
+            } else {
+                Some(custom_name.as_str())
+            };
+            api::import_playlist(&token, &url, name_opt)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.import_loading = false;
+                match res {
+                    Ok(job) => {
+                        let job_id = job.id.clone();
+                        view.import_job = Some(job);
+                        view.import_url_input.update(cx, |i, cx| i.clear(cx));
+                        view.import_name_input.update(cx, |i, cx| i.clear(cx));
+                        view.poll_import_job(job_id, cx);
+                    }
+                    Err(e) => view.import_error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_import_job(&mut self, job_id: String, cx: &mut Context<Self>) {
+        let token = self.token.clone();
+        cx.spawn(async move |this, cx| {
+            for _ in 0..45 {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let t = token.clone();
+                let jid = job_id.clone();
+                let job_res = cx
+                    .background_executor()
+                    .spawn(async move { api::fetch_import_job(&t, &jid) })
+                    .await;
+
+                let done = this
+                    .update(cx, |view, cx| match job_res {
+                        Ok(job) => {
+                            let finished = job.status == "completed" || job.status == "failed";
+                            let target_pid = job.target_playlist_id.clone();
+                            let status = job.status.clone();
+                            view.import_job = Some(job);
+                            if status == "completed" {
+                                view.show_toast("Playlist imported!", false, cx);
+                                view.load_initial_data(cx);
+                                if let Some(pid) = target_pid {
+                                    view.open_playlist(pid, cx);
+                                }
+                            }
+                            cx.notify();
+                            finished
+                        }
+                        Err(_) => true,
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_and_upload_avatar(&mut self, cx: &mut Context<Self>) {
+        if self.avatar_uploading {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose profile picture (JPG, PNG, WebP)".into()),
+        });
+        let token = self.token.clone();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.avatar_uploading = true;
+                cx.notify();
+            });
+
+            let upload_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| format!("Could not read image file: {e}"))?;
+                    api::upload_avatar(&token, &bytes)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.avatar_uploading = false;
+                match upload_res {
+                    Ok(new_url) => {
+                        view.image_cache.remove(&new_url);
+                        view.image_inflight.remove(&new_url);
+                        view.user.avatar_url = Some(new_url);
+                        view.ensure_user_avatar_loaded(cx);
+                        view.show_toast("Profile picture updated", false, cx);
+                    }
+                    Err(e) => view.show_toast(e, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_saving {
+            return;
+        }
+        let display_name = self.settings_display_name.read(cx).value().to_string();
+        let username = self.settings_username.read(cx).value().to_string();
+        let bio = self.settings_bio.read(cx).value().to_string();
+        let is_public = self.settings_is_public;
+        let audio_quality = self.settings_audio_quality.clone();
+        let token = self.token.clone();
+
+        self.settings_saving = true;
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            api::update_me(&token, &display_name, &username, &bio, is_public, &audio_quality)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings_saving = false;
+                match res {
+                    Ok(updated) => {
+                        view.user = updated;
+                        view.ensure_user_avatar_loaded(cx);
+                        view.show_toast("Changes saved", false, cx);
+                    }
+                    Err(e) => view.show_toast(e, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn start_youtube_connect(&mut self, cx: &mut Context<Self>) {
+        if self.yt_auth_loading {
+            return;
+        }
+        self.yt_auth_loading = true;
+        self.yt_auth_challenge = None;
+        cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { youtube::start_device_auth() });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.yt_auth_loading = false;
+                match res {
+                    Ok(challenge) => {
+                        let _ = api::open_system_browser(&challenge.verification_url);
+                        let device_code = challenge.device_code.clone();
+                        let interval = challenge.interval_secs;
+                        let max_polls = (challenge.expires_in_secs / interval.max(3)).min(90);
+                        view.yt_auth_challenge = Some(challenge);
+                        view.poll_youtube_connect(device_code, interval, max_polls, cx);
+                    }
+                    Err(e) => view.show_toast(e, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_youtube_connect(
+        &mut self,
+        device_code: String,
+        interval_secs: u64,
+        max_polls: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..max_polls {
+                cx.background_executor()
+                    .timer(Duration::from_secs(interval_secs))
+                    .await;
+                let code = device_code.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { youtube::poll_device_auth_once(&code) })
+                    .await;
+
+                let done = this
+                    .update(cx, |view, cx| {
+                        if view.yt_auth_challenge.is_none() {
+                            return true;
+                        }
+                        match res {
+                            Ok(Some(_)) => {
+                                view.yt_connected = true;
+                                view.yt_auth_challenge = None;
+                                view.show_toast("YouTube Music connected", false, cx);
+                                cx.notify();
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(e) => {
+                                view.yt_auth_challenge = None;
+                                view.show_toast(e, true, cx);
+                                cx.notify();
+                                true
+                            }
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn disconnect_youtube(&mut self, cx: &mut Context<Self>) {
+        youtube::disconnect_youtube();
+        self.yt_connected = false;
+        self.yt_auth_challenge = None;
+        self.show_toast("YouTube disconnected", false, cx);
+        cx.notify();
+    }
+
+    // ─── Playback & Lyrics ──────────────────────────────────────────────────────
+
+    pub(super) fn play_track(
+        &mut self,
+        track: ApiTrack,
+        new_queue: Option<Vec<ApiTrack>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(q) = new_queue {
+            self.queue = q;
+        }
+        if !self.fx_keep_across_tracks && self.has_active_fx() {
+            self.fx_speed = 1.0;
+            self.fx_pitch_st = 0.0;
+            self.fx_reverb = false;
+            self.sync_audio_fx();
+        }
+        if let Some(url) = &track.cover_url {
+            self.ensure_image_loaded(url, true, cx);
+        }
+
+        // Update local deduplicated Recently Played immediately
+        self.recent_tracks.retain(|t| t.id != track.id);
+        self.recent_tracks.insert(0, track.clone());
+
+        self.play_request_id = self.play_request_id.wrapping_add(1);
+        let req_id = self.play_request_id;
+        let track_id = track.id.clone();
+        let cached_vid = self
+            .video_id_cache
+            .get(&track_id)
+            .cloned()
+            .or_else(|| track_id.strip_prefix("yt:").map(String::from));
+        let quality = self.settings_audio_quality.clone();
+        let volume = if self.muted { 0.0 } else { self.volume };
+
+        self.audio.stop();
+        self.current_track = Some(track.clone());
+        self.audio_loading = true;
+        self.is_playing = false;
+        self.position_ms = 0;
+        self.display_pos_ms = 0.0;
+        self.lyrics_scroll_init = false;
+        self.lyrics_manual_offset = 0.0;
+        self.lyrics_last_scroll = None;
+        self.lyrics_line_focus.clear();
+        self.lyrics_wave_line = None;
+        self.lyrics_wave_pos = -3.0;
+        self.last_tick = Instant::now();
+        self.current_lyrics = None;
+        self.lyrics_error = None;
+        self.sync_system_media();
+        self.fetch_lyrics_for(&track, cx);
+        cx.notify();
+
+        let track_for_yt = track.clone();
+        let token_for_fallback = self.token.clone();
+        let tid_for_fallback = track_id.clone();
+        let task = cx.background_executor().spawn(async move {
+            match youtube::resolve_track_audio_with_fallback(&track_for_yt, cached_vid, &quality) {
+                Ok((vid, resolved, bytes)) => {
+                    Ok::<_, String>((vid, resolved.duration_ms, resolved.is_partial_preview, bytes))
+                }
+                Err(yt_err) => {
+                    if !tid_for_fallback.starts_with("yt:") {
+                        if let Ok(srv) = api::resolve_track_stream(
+                            &token_for_fallback,
+                            &tid_for_fallback,
+                            &quality,
+                        ) {
+                            if let Ok(srv_bytes) =
+                                youtube::download_direct_url(&srv.url, srv.headers.as_ref())
+                            {
+                                return Ok::<_, String>((String::new(), 0, false, srv_bytes));
+                            }
+                        }
+                    }
+                    Err(yt_err)
+                }
+            }
+        });
+
+        let token_for_history = self.token.clone();
+        let track_for_history = track;
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.play_request_id != req_id {
+                    return;
+                }
+                view.audio_loading = false;
+                match res {
+                    Ok((vid, stream_dur_ms, is_partial, bytes)) => {
+                        if is_partial {
+                            if !view.yt_connected && !view.yt_skip_prompt_dismissed {
+                                view.yt_skip_prompt_open = true;
+                                view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
+                            } else {
+                                view.show_toast(
+                                    "Stream was throttled by YouTube (partial audio).",
+                                    true,
+                                    cx,
+                                );
+                            }
+                        } else if !vid.is_empty() {
+                            view.video_id_cache.insert(track_id.clone(), vid);
+                        }
+                        if let Some(cur) = &mut view.current_track {
+                            if cur.duration_ms == 0 && stream_dur_ms > 0 {
+                                cur.duration_ms = stream_dur_ms;
+                            }
+                        }
+                        view.audio.load_and_play(bytes, volume);
+                        view.is_playing = true;
+                        view.position_ms = 0;
+                        view.display_pos_ms = 0.0;
+                        view.last_tick = Instant::now();
+                        view.sync_system_media();
+
+                        if !track_for_history.id.starts_with("yt:") {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    api::record_history(
+                                        &token_for_history,
+                                        &track_for_history,
+                                        15_000,
+                                    );
+                                })
+                                .detach();
+                        }
+                    }
+                    Err(e) => {
+                        view.is_playing = false;
+                        view.sync_system_media();
+                        if !view.yt_connected && !view.yt_skip_prompt_dismissed {
+                            view.yt_skip_prompt_open = true;
+                            view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
+                        }
+                        view.show_toast(e, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Detects NetEase/QQ Music/metadata credit lines prepended to synced lyrics
+    /// (e.g. "作词 : ...", "作曲 : ...", "制作人 : ...", "Producer: ...").
+    pub(super) fn is_lyrics_credit_line(text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        // Check for colon (ASCII ':' or full-width '：') near the start of the line
+        let colon_pos = trimmed.find(':').or_else(|| trimmed.find('：'));
+        let Some(pos) = colon_pos else {
+            return false;
+        };
+        let label = trimmed[..pos].trim();
+        let label_lower = label.to_lowercase();
+        const CJK_LABELS: &[&str] = &[
+            "作词", "作詞", "作曲", "编曲", "編曲", "制作人", "製作人", "监制", "監製",
+            "混音", "母带", "母帶", "录音", "錄音", "和声", "和聲", "演唱", "歌手",
+            "词", "詞", "曲", "词曲", "詞曲", "原唱", "出品", "发行", "發行",
+            "统筹", "統籌", "企划", "企劃", "吉他", "贝斯", "貝斯", "鼓", "键盘", "鍵盤",
+            "弦乐", "弦樂", "配唱", "人声", "人聲", "词/曲", "作词/作曲",
+        ];
+        if CJK_LABELS.iter().any(|&k| label == k) {
+            return true;
+        }
+        const EN_LABELS: &[&str] = &[
+            "op", "sp", "lyricist", "lyrics", "lyrics by", "composer", "composed by",
+            "producer", "produced by", "written by", "writer", "arranged by", "arranger",
+            "mixed by", "mixing", "mastered by", "mastering", "vocals by", "songwriter",
+            "executive producer", "recording", "recorded by",
+        ];
+        EN_LABELS.iter().any(|&k| label_lower == k)
+    }
+
+    pub(super) fn fetch_lyrics_for(&mut self, track: &ApiTrack, cx: &mut Context<Self>) {
+        self.lyrics_loading = true;
+        self.lyrics_error = None;
+        let token = self.token.clone();
+        let tid = track.id.clone();
+        let fallback_query = format!("{} {}", track.title, track.artist_line());
+        let task = cx.background_executor().spawn(async move {
+            let resolved_tid = if tid.starts_with("yt:") {
+                api::search_tracks(&token, &fallback_query)
+                    .ok()
+                    .and_then(|v| v.into_iter().next())
+                    .map(|t| t.id)
+                    .ok_or_else(|| "Lyrics unavailable for this radio track.".to_string())?
+            } else {
+                tid.clone()
+            };
+            api::fetch_lyrics(&token, &resolved_tid).map(|l| (tid, l))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.lyrics_loading = false;
+                match result {
+                    Ok((tid, mut lyrics)) => {
+                        if view.current_track.as_ref().map(|t| t.id.as_str()) == Some(tid.as_str())
+                        {
+                            // Strip NetEase / QQ Music / metadata credit lines ("作词 : ...", "作曲 : ...", "制作人 : ...")
+                            lyrics
+                                .synced_lines
+                                .retain(|l| l.is_instrumental || !Self::is_lyrics_credit_line(&l.text));
+                            if let Some(plain) = &lyrics.plain_text {
+                                let cleaned: String = plain
+                                    .lines()
+                                    .filter(|line| !Self::is_lyrics_credit_line(line))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                lyrics.plain_text = if cleaned.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(cleaned)
+                                };
+                            }
+
+                            // Detect unsynced / bogus-zero-timestamp synced_lines (e.g. every line has startMs == 0):
+                            // Without this check, `rposition(effective_ms >= start_ms)` snaps to the VERY LAST line at 00:01!
+                            let non_zero_count =
+                                lyrics.synced_lines.iter().filter(|l| l.start_ms > 0).count();
+                            let has_real_sync = lyrics.sync_type != "none"
+                                && lyrics.synced_lines.len() >= 2
+                                && non_zero_count * 2 >= lyrics.synced_lines.len();
+
+                            if !has_real_sync {
+                                if lyrics
+                                    .plain_text
+                                    .as_deref()
+                                    .map(|s| s.trim().is_empty())
+                                    .unwrap_or(true)
+                                    && !lyrics.synced_lines.is_empty()
+                                {
+                                    let joined = lyrics
+                                        .synced_lines
+                                        .iter()
+                                        .filter(|l| !l.is_instrumental && !l.text.trim().is_empty())
+                                        .map(|l| l.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if !joined.is_empty() {
+                                        lyrics.plain_text = Some(joined);
+                                    }
+                                }
+                                lyrics.synced_lines.clear();
+                            } else {
+                                // Ensure strictly sorted ascending timestamps and strip duplicate 0ms lines
+                                lyrics.synced_lines.sort_by_key(|l| l.start_ms);
+                                let mut seen_zero = false;
+                                lyrics.synced_lines.retain(|l| {
+                                    if l.start_ms == 0 {
+                                        if seen_zero {
+                                            return false;
+                                        }
+                                        seen_zero = true;
+                                    }
+                                    true
+                                });
+                            }
+
+                            view.current_lyrics = Some(lyrics);
+                            view.lyrics_scroll_init = false;
+                            view.lyrics_manual_offset = 0.0;
+                            view.lyrics_last_scroll = None;
+                            view.lyrics_line_focus.clear();
+                            view.lyrics_wave_line = None;
+                            view.lyrics_wave_pos = -3.4;
+                            if let Some(pending) = view.pending_visual_mode.take() {
+                                if view.has_syllable_lyrics() {
+                                    view.visual_lyrics_mode = pending;
+                                    view.visual_mode_rev = view.visual_mode_rev.wrapping_add(1);
+                                    view.lyrics_open = false;
+                                    view.visual_open = true;
+                                } else {
+                                    view.show_toast(
+                                        "Syllable-synced lyrics required for Visual Lyrics",
+                                        true,
+                                        cx,
+                                    );
+                                }
+                            } else if view.visual_open && !view.has_syllable_lyrics() {
+                                // Track changed to one without syllable sync -> close Visual Stage cleanly
+                                view.visual_open = false;
+                            }
+                            view.sync_window_chrome_for_lyrics(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if view.pending_visual_mode.take().is_some() {
+                            view.show_toast("Lyrics unavailable for this track", true, cx);
+                        }
+                        view.lyrics_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn play_next(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let next_idx = if self.shuffle && self.queue.len() > 1 {
+            let cur_idx = self
+                .current_track
+                .as_ref()
+                .and_then(|c| self.queue.iter().position(|t| t.id == c.id))
+                .unwrap_or(0);
+            let salt = self.last_tick.elapsed().subsec_nanos() as usize;
+            (cur_idx + 1 + (salt % (self.queue.len() - 1))) % self.queue.len()
+        } else if let Some(cur) = &self.current_track {
+            self.queue
+                .iter()
+                .position(|t| t.id == cur.id)
+                .map(|i| (i + 1) % self.queue.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let next = self.queue[next_idx].clone();
+        self.play_track(next, None, cx);
+    }
+
+    pub(super) fn play_prev(&mut self, cx: &mut Context<Self>) {
+        if self.position_ms > 3000 {
+            self.position_ms = 0;
+            self.display_pos_ms = 0.0;
+            self.audio.seek(0);
+            cx.notify();
+            return;
+        }
+        if self.queue.is_empty() {
+            return;
+        }
+        let prev_idx = if let Some(cur) = &self.current_track {
+            self.queue
+                .iter()
+                .position(|t| t.id == cur.id)
+                .map(|i| if i == 0 { self.queue.len() - 1 } else { i - 1 })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let prev = self.queue[prev_idx].clone();
+        self.play_track(prev, None, cx);
+    }
+
+    pub(super) fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
+        if self.audio_loading {
+            return;
+        }
+        if let Some(cur) = self.current_track.clone() {
+            if !self.audio.has_track() {
+                self.play_track(cur, None, cx);
+            } else if self.is_playing {
+                self.audio.pause();
+                self.is_playing = false;
+                self.sync_system_media();
+                cx.notify();
+            } else {
+                self.audio.play();
+                self.is_playing = true;
+                self.last_tick = Instant::now();
+                self.sync_system_media();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn toggle_like(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let token = self.token.clone();
+        let was_liked = self.liked_ids.contains(&track.id);
+        if was_liked {
+            self.liked_ids.remove(&track.id);
+            self.liked_tracks.retain(|t| t.id != track.id);
+            let tid = track.id.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = api::unlike_track(&token, &tid);
+                })
+                .detach();
+        } else {
+            self.liked_ids.insert(track.id.clone());
+            self.liked_tracks.insert(0, track.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = api::like_track(&token, &track);
+                })
+                .detach();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn seek_from_mouse_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.seek_bounds else {
+            return;
+        };
+        let width: f32 = bounds.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let left: f32 = bounds.origin.x.into();
+        let mx: f32 = mouse_x.into();
+        let frac = ((mx - left) / width).clamp(0.0, 1.0);
+        if let Some(track) = &self.current_track {
+            let dur = track.duration_ms.max(1);
+            let target_ms = ((dur as f64) * (frac as f64)).round() as u64;
+            self.position_ms = target_ms;
+            self.display_pos_ms = target_ms as f64;
+            self.lyrics_wave_line = None;
+            self.audio.seek(target_ms);
+            self.last_tick = Instant::now();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn volume_from_mouse_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.volume_bounds else {
+            return;
+        };
+        let width: f32 = bounds.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let left: f32 = bounds.origin.x.into();
+        let mx: f32 = mouse_x.into();
+        let frac = ((mx - left) / width).clamp(0.0, 1.0);
+        self.volume = frac;
+        self.muted = frac <= 0.005;
+        if frac > 0.02 {
+            self.last_volume = frac;
+        }
+        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        cx.notify();
+    }
+
+    pub(super) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.muted || self.volume <= 0.005 {
+            self.muted = false;
+            self.volume = self.last_volume.max(0.25);
+        } else {
+            self.last_volume = self.volume;
+            self.muted = true;
+            self.volume = 0.0;
+        }
+        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        cx.notify();
+    }
+
+    // ─── Audio FX (Speed, Pitch, Vinyl Link, Stereo Reverb) & Tools Tray ────────
+
+    pub(super) fn has_active_fx(&self) -> bool {
+        (self.fx_speed - 1.0).abs() > 0.005
+            || self.fx_pitch_st.abs() > 0.05
+            || self.fx_reverb
+            || self.eq_enabled
+            || self.visual_open
+    }
+
+    pub(super) fn has_active_speed_fx(&self) -> bool {
+        (self.fx_speed - 1.0).abs() > 0.005 || self.fx_pitch_st.abs() > 0.05 || self.fx_reverb
+    }
+
+    pub(super) fn sync_eq(&self) {
+        self.audio.set_eq(self.eq_enabled, self.eq_bands);
+    }
+
+    pub(super) fn apply_eq_preset(&mut self, name: &'static str, bands: [f32; 10], cx: &mut Context<Self>) {
+        self.eq_preset_name = name;
+        self.eq_bands = bands;
+        self.eq_enabled = name != "Flat" || bands.iter().any(|b| b.abs() > 0.05);
+        self.sync_eq();
+        cx.notify();
+    }
+
+    pub(super) fn set_eq_band(&mut self, idx: usize, db: f32, cx: &mut Context<Self>) {
+        if idx >= 10 {
+            return;
+        }
+        let snapped = (db.clamp(-12.0, 12.0) * 2.0).round() / 2.0;
+        self.eq_bands[idx] = snapped;
+        self.eq_enabled = true;
+        self.eq_preset_name = "Custom";
+        self.sync_eq();
+        cx.notify();
+    }
+
+    pub(super) fn eq_band_from_mouse_y(&mut self, idx: usize, mouse_y: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.eq_band_bounds[idx] else {
+            return;
+        };
+        let y: f32 = mouse_y.into();
+        let top: f32 = bounds.origin.y.into();
+        let height: f32 = bounds.size.height.into();
+        if height <= 1.0 {
+            return;
+        }
+        let ratio = (1.0 - (y - top) / height).clamp(0.0, 1.0);
+        let db = -12.0 + ratio * 24.0;
+        self.set_eq_band(idx, db, cx);
+    }
+
+    pub(super) fn reset_eq(&mut self, cx: &mut Context<Self>) {
+        self.eq_bands = [0.0; 10];
+        self.eq_preset_name = "Flat";
+        self.eq_enabled = false;
+        self.sync_eq();
+        cx.notify();
+    }
+
+    pub(super) fn sync_audio_fx(&self) {
+        self.audio.set_fx(
+            self.fx_speed,
+            self.fx_pitch_st,
+            self.fx_link_speed_pitch,
+            self.fx_reverb,
+        );
+    }
+
+    pub(super) fn set_fx_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let clamped = (speed.clamp(0.50, 2.00) * 100.0).round() / 100.0;
+        self.fx_speed = clamped;
+        if self.fx_link_speed_pitch {
+            let st = (12.0 * clamped.log2()).clamp(-12.0, 12.0);
+            self.fx_pitch_st = (st * 10.0).round() / 10.0;
+        }
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    pub(super) fn set_fx_pitch(&mut self, st: f32, cx: &mut Context<Self>) {
+        let clamped = (st.clamp(-12.0, 12.0) * 10.0).round() / 10.0;
+        self.fx_pitch_st = clamped;
+        if self.fx_link_speed_pitch {
+            let spd = 2.0f32.powf(clamped / 12.0).clamp(0.50, 2.00);
+            self.fx_speed = (spd * 100.0).round() / 100.0;
+        }
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_fx_link(&mut self, cx: &mut Context<Self>) {
+        self.fx_link_speed_pitch = !self.fx_link_speed_pitch;
+        if self.fx_link_speed_pitch {
+            let st = (12.0 * self.fx_speed.log2()).clamp(-12.0, 12.0);
+            self.fx_pitch_st = (st * 10.0).round() / 10.0;
+        }
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    pub(super) fn reset_fx(&mut self, cx: &mut Context<Self>) {
+        self.fx_speed = 1.0;
+        self.fx_pitch_st = 0.0;
+        self.fx_reverb = false;
+        self.sync_audio_fx();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_tray(&mut self, cx: &mut Context<Self>) {
+        self.tray_open = !self.tray_open;
+        if self.tray_open {
+            self.tray_view = TrayView::Menu;
+            self.tray_anim_rev = self.tray_anim_rev.wrapping_add(1);
+            self.tray_view_rev = self.tray_view_rev.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_tray_view(&mut self, view: TrayView, cx: &mut Context<Self>) {
+        if self.tray_view != view {
+            self.tray_view = view;
+            self.tray_view_rev = self.tray_view_rev.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn apply_fx_vibe(&mut self, speed: f32, reverb: bool, cx: &mut Context<Self>) {
+        self.fx_link_speed_pitch = true;
+        self.fx_reverb = reverb;
+        self.set_fx_speed(speed, cx);
+    }
+
+    pub(super) fn speed_from_mouse_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.fx_speed_bounds else {
+            return;
+        };
+        let x: f32 = mouse_x.into();
+        let left: f32 = bounds.origin.x.into();
+        let width: f32 = bounds.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let ratio = ((x - left) / width).clamp(0.0, 1.0);
+        let speed = 0.50 + ratio * 1.00;
+        self.set_fx_speed(speed, cx);
+    }
+
+    pub(super) fn pitch_from_mouse_x(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(bounds) = self.fx_pitch_bounds else {
+            return;
+        };
+        let x: f32 = mouse_x.into();
+        let left: f32 = bounds.origin.x.into();
+        let width: f32 = bounds.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let ratio = ((x - left) / width).clamp(0.0, 1.0);
+        let st = -12.0 + ratio * 24.0;
+        self.set_fx_pitch(st, cx);
+    }
+}

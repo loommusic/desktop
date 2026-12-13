@@ -1,0 +1,923 @@
+mod chrome;
+mod discovery_pages;
+mod library_pages;
+mod lyrics_view;
+mod playback;
+mod state;
+mod tools_tray;
+mod wrapped_settings;
+
+use gpui::{
+    Animation, AnimationExt, AppContext, Bounds, Context, ElementId, Entity, EventEmitter, Image,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Pixels, Render, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder, px, svg,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::api::{
+    self, ApiConnectDevice, ApiImportJob, ApiLyrics, ApiOAuthAccount, ApiPlaylist,
+    ApiPlaylistItem, ApiTrack, ApiWrapped, UserProfile,
+};
+use crate::audio::AudioEngine;
+use crate::components::text_input::TextInput;
+use crate::components::titlebar::WindowChrome;
+use crate::media_controls::{SystemMediaAction, SystemMediaBridge};
+use crate::theme::{
+    BG_ALABASTER, BG_HOVER, BG_SUBTLE, BG_WHITE, BORDER_DEFAULT, BORDER_SUBTLE, BRAND_HOVER,
+    BRAND_PEACH, BRAND_PRIMARY, BRAND_TINT, DANGER, FONT_DISPLAY, FONT_UI, SUCCESS, TEXT_MUTED,
+    TEXT_ON_BRAND, TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha, make_inset_shadow,
+    make_shadow,
+};
+use crate::views::visual_lyrics::{self, VisualLyricsMode};
+use crate::youtube::{
+    self, DeviceAuthChallenge, YtmArtistDetail, YtmCollectionDetail, YtmSearchBundle,
+};
+
+#[derive(Clone)]
+struct AmbientScene {
+    base_rgb: u32,
+    accent_rgbs: Vec<u32>,
+    orbs: Vec<Arc<Image>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HomeViewEvent {
+    SignOut,
+    InitialDataLoaded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Page {
+    Home,
+    Search,
+    Library,
+    LikedSongs,
+    Playlist(String),
+    Artist(String),
+    Album(String),
+    ExternalPlaylist(String),
+    Import,
+    Wrapped,
+    Settings,
+}
+
+impl Page {
+    fn top_nav_index(&self) -> Option<usize> {
+        match self {
+            Page::Home => Some(0),
+            Page::Search | Page::Artist(_) | Page::Album(_) | Page::ExternalPlaylist(_) => Some(1),
+            Page::Library | Page::LikedSongs | Page::Playlist(_) | Page::Import => Some(2),
+            Page::Wrapped => Some(3),
+            Page::Settings => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchTab {
+    All,
+    Songs,
+    Artists,
+    Albums,
+    Playlists,
+}
+
+impl SearchTab {
+    fn index(self) -> usize {
+        match self {
+            SearchTab::All => 0,
+            SearchTab::Songs => 1,
+            SearchTab::Artists => 2,
+            SearchTab::Albums => 3,
+            SearchTab::Playlists => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Account,
+    Playback,
+    Integrations,
+    Devices,
+}
+
+impl SettingsSection {
+    fn index(self) -> usize {
+        match self {
+            SettingsSection::Account => 0,
+            SettingsSection::Playback => 1,
+            SettingsSection::Integrations => 2,
+            SettingsSection::Devices => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryFilter {
+    All,
+    Playlists,
+    Liked,
+    Recent,
+}
+
+impl LibraryFilter {
+    fn index(self) -> usize {
+        match self {
+            LibraryFilter::All => 0,
+            LibraryFilter::Playlists => 1,
+            LibraryFilter::Liked => 2,
+            LibraryFilter::Recent => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayView {
+    Menu,
+    AudioFx,
+    Equalizer,
+    VisualLyrics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EqCategory {
+    Enhance,
+    Genres,
+    Devices,
+}
+
+impl EqCategory {
+    fn index(self) -> usize {
+        match self {
+            EqCategory::Enhance => 0,
+            EqCategory::Genres => 1,
+            EqCategory::Devices => 2,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TrackContextMenu {
+    track: ApiTrack,
+    x: f32,
+    y: f32,
+    removable_item_id: Option<String>,
+    show_playlists: bool,
+    rev: u64,
+}
+
+pub struct HomeView {
+    token: String,
+    user: UserProfile,
+    window_chrome: Entity<WindowChrome>,
+
+    // Real page navigation history & smooth transition animations
+    page: Page,
+    nav_history: Vec<Page>,
+    nav_pos: usize,
+    page_anim_rev: u64,
+    lyrics_open: bool,
+    lyrics_anim_rev: u64,
+
+    // Search & Rich Discovery (Songs, Artists, Albums, External Playlists)
+    search_input: Entity<TextInput>,
+    search_results: Vec<ApiTrack>,
+    search_bundle: YtmSearchBundle,
+    search_tab: SearchTab,
+    search_tab_rev: u64,
+    search_loading: bool,
+    search_error: Option<String>,
+    last_query: String,
+    active_genre: Option<String>,
+    recent_searches: Vec<String>,
+    active_artist: Option<YtmArtistDetail>,
+    artist_loading: bool,
+    active_collection: Option<YtmCollectionDetail>,
+    collection_loading: bool,
+
+    // Library & Playlists
+    playlists: Vec<ApiPlaylist>,
+    playlist_covers: HashMap<String, Vec<String>>,
+    playlist_counts: HashMap<String, usize>,
+    library_filter: LibraryFilter,
+    library_anim_rev: u64,
+    library_grid_mode: bool,
+    active_playlist: Option<ApiPlaylist>,
+    active_playlist_items: Vec<ApiPlaylistItem>,
+    playlist_loading: bool,
+    show_new_playlist: bool,
+    new_playlist_input: Entity<TextInput>,
+    creating_playlist: bool,
+    #[allow(dead_code)]
+    add_target_playlist_idx: usize,
+
+    // Import Playlist
+    import_url_input: Entity<TextInput>,
+    import_name_input: Entity<TextInput>,
+    import_loading: bool,
+    import_job: Option<ApiImportJob>,
+    import_error: Option<String>,
+
+    // Home Feeds & Likes
+    recommendations: Vec<ApiTrack>,
+    recent_tracks: Vec<ApiTrack>,
+    liked_tracks: Vec<ApiTrack>,
+    liked_ids: HashSet<String>,
+
+    // Wrapped
+    wrapped_period: &'static str,
+    wrapped_data: Option<ApiWrapped>,
+    wrapped_loading: bool,
+
+    // Settings
+    settings_section: SettingsSection,
+    settings_display_name: Entity<TextInput>,
+    settings_username: Entity<TextInput>,
+    settings_bio: Entity<TextInput>,
+    settings_is_public: bool,
+    settings_audio_quality: String,
+    settings_saving: bool,
+    avatar_uploading: bool,
+    oauth_accounts: Vec<ApiOAuthAccount>,
+    connect_devices: Vec<ApiConnectDevice>,
+
+    // Native Audio Player, Windows SMTC Media Keys & 120fps Lyrics
+    audio: AudioEngine,
+    media_bridge: Option<SystemMediaBridge>,
+    audio_loading: bool,
+    play_request_id: u64,
+    video_id_cache: HashMap<String, String>,
+    yt_connected: bool,
+    yt_auth_challenge: Option<DeviceAuthChallenge>,
+    yt_auth_loading: bool,
+    yt_skip_prompt_open: bool,
+    yt_skip_prompt_dismissed: bool,
+    yt_skip_prompt_rev: u64,
+    queue: Vec<ApiTrack>,
+    current_track: Option<ApiTrack>,
+    is_playing: bool,
+    shuffle: bool,
+    repeat: bool,
+    position_ms: u64,
+    display_pos_ms: f64,
+    anim_time_s: f32,
+    lyrics_scroll_y: f32,
+    lyrics_scroll_vel: f32,
+    lyrics_scroll_init: bool,
+    lyrics_manual_offset: f32,
+    lyrics_last_scroll: Option<Instant>,
+    lyrics_line_focus: HashMap<usize, f32>,
+    lyrics_wave_line: Option<usize>,
+    lyrics_wave_pos: f32,
+    last_tick: Instant,
+    volume: f32,
+    muted: bool,
+    last_volume: f32,
+    seeking: bool,
+    seek_bounds: Option<Bounds<Pixels>>,
+    dragging_volume: bool,
+    volume_bounds: Option<Bounds<Pixels>>,
+    current_lyrics: Option<ApiLyrics>,
+    lyrics_loading: bool,
+    lyrics_error: Option<String>,
+
+    // Remote image cache + GPU-blurred multi-orb ambient album-art scenes
+    image_cache: HashMap<String, Arc<Image>>,
+    ambient_cache: HashMap<String, AmbientScene>,
+    image_inflight: HashSet<String>,
+
+    // Toast notification
+    toast: Option<(String, bool)>,
+
+    // Queue drawer, Right-Click Context Menu, Settings/Player Hover & Animation State
+    // Audio FX & Windows-style Tools Tray Popover
+    tray_open: bool,
+    tray_anim_rev: u64,
+    tray_view: TrayView,
+    tray_view_rev: u64,
+    fx_speed: f32,
+    fx_pitch_st: f32,
+    fx_link_speed_pitch: bool,
+    fx_keep_across_tracks: bool,
+    fx_reverb: bool,
+    fx_speed_bounds: Option<Bounds<Pixels>>,
+    fx_pitch_bounds: Option<Bounds<Pixels>>,
+    dragging_speed: bool,
+    dragging_pitch: bool,
+    // 10-Band Studio Equalizer
+    eq_enabled: bool,
+    eq_bands: [f32; 10],
+    eq_preset_name: &'static str,
+    eq_category: EqCategory,
+    eq_band_bounds: [Option<Bounds<Pixels>>; 10],
+    dragging_eq_band: Option<usize>,
+    // Visual Lyrics Studio (Completely separate from Classic Lyrics!)
+    visual_open: bool,
+    visual_lyrics_mode: VisualLyricsMode,
+    pending_visual_mode: Option<VisualLyricsMode>,
+    visual_mode_rev: u64,
+    queue_open: bool,
+    queue_anim_rev: u64,
+    context_menu: Option<TrackContextMenu>,
+    context_menu_rev: u64,
+    settings_anim_rev: u64,
+    seek_hover: bool,
+    vol_hover: bool,
+
+    // Responsive viewport tracking (for fullscreen / high-res scaling)
+    viewport_w: f32,
+    viewport_h: f32,
+}
+
+#[derive(Clone, Copy)]
+struct LyricsMetrics {
+    stage_max_w: f32,
+    stage_px: f32,
+    stage_gap: f32,
+    cover_size: f32,
+    cover_radius: f32,
+    deck_gap: f32,
+    deck_title_sz: f32,
+    deck_artist_sz: f32,
+    play_btn_sz: f32,
+    ctrl_btn_sz: f32,
+    ctrl_icon_sz: f32,
+    font_sz: f32,
+    line_lh: f32,
+    word_gap: f32,
+    dot_sz: f32,
+    anchor_y: f32,
+    chars_per_row: f32,
+}
+
+impl EventEmitter<HomeViewEvent> for HomeView {}
+
+impl HomeView {
+    pub fn new(token: String, user: UserProfile, cx: &mut Context<Self>) -> Self {
+        let window_chrome = cx.new(WindowChrome::new_inline);
+        let search_input = cx.new(|cx| {
+            TextInput::new(
+                "search-input",
+                "",
+                "Search songs, artists, albums...",
+                false,
+                cx,
+            )
+        });
+        let new_playlist_input =
+            cx.new(|cx| TextInput::new("new-pl-input", "", "Give your playlist a name...", false, cx));
+        let import_url_input = cx.new(|cx| {
+            TextInput::new(
+                "import-url-input",
+                "",
+                "Paste Spotify, Deezer, YouTube, SoundCloud, or Apple Music URL...",
+                false,
+                cx,
+            )
+        });
+        let import_name_input = cx.new(|cx| {
+            TextInput::new(
+                "import-name-input",
+                "",
+                "Custom playlist name (optional)",
+                false,
+                cx,
+            )
+        });
+
+        let settings_display_name = cx.new(|cx| {
+            let mut input = TextInput::new("settings-dn-input", "", "Your display name", false, cx);
+            if let Some(dn) = &user.display_name {
+                input.set_value(dn.clone(), cx);
+            }
+            input
+        });
+        let settings_username = cx.new(|cx| {
+            let mut input = TextInput::new("settings-un-input", "", "username", false, cx);
+            input.set_value(user.username.clone(), cx);
+            input
+        });
+        let settings_bio = cx.new(|cx| {
+            let mut input =
+                TextInput::new("settings-bio-input", "", "A short bio about your taste...", false, cx);
+            if let Some(bio) = &user.bio {
+                input.set_value(bio.clone(), cx);
+            }
+            input
+        });
+        let settings_is_public = user.is_public;
+        let settings_audio_quality = user
+            .preferences
+            .as_ref()
+            .and_then(|p| p.audio_quality.clone())
+            .unwrap_or_else(|| "high".to_string());
+
+        let mut this = Self {
+            token,
+            user,
+            window_chrome,
+            page: Page::Home,
+            nav_history: vec![Page::Home],
+            nav_pos: 0,
+            page_anim_rev: 1,
+            lyrics_open: false,
+            lyrics_anim_rev: 0,
+            search_input,
+            search_results: Vec::new(),
+            search_bundle: YtmSearchBundle::default(),
+            search_tab: SearchTab::All,
+            search_tab_rev: 1,
+            search_loading: false,
+            search_error: None,
+            last_query: String::new(),
+            active_genre: None,
+            recent_searches: Vec::new(),
+            active_artist: None,
+            artist_loading: false,
+            active_collection: None,
+            collection_loading: false,
+            playlists: Vec::new(),
+            playlist_covers: HashMap::new(),
+            playlist_counts: HashMap::new(),
+            library_filter: LibraryFilter::All,
+            library_anim_rev: 1,
+            library_grid_mode: true,
+            active_playlist: None,
+            active_playlist_items: Vec::new(),
+            playlist_loading: false,
+            show_new_playlist: false,
+            new_playlist_input,
+            creating_playlist: false,
+            add_target_playlist_idx: 0,
+            import_url_input,
+            import_name_input,
+            import_loading: false,
+            import_job: None,
+            import_error: None,
+            recommendations: Vec::new(),
+            recent_tracks: Vec::new(),
+            liked_tracks: Vec::new(),
+            liked_ids: HashSet::new(),
+            wrapped_period: "30d",
+            wrapped_data: None,
+            wrapped_loading: false,
+            settings_section: SettingsSection::Account,
+            settings_display_name,
+            settings_username,
+            settings_bio,
+            settings_is_public,
+            settings_audio_quality,
+            settings_saving: false,
+            avatar_uploading: false,
+            oauth_accounts: Vec::new(),
+            connect_devices: Vec::new(),
+            audio: AudioEngine::new(),
+            media_bridge: None,
+            audio_loading: false,
+            play_request_id: 0,
+            video_id_cache: HashMap::new(),
+            yt_connected: youtube::is_youtube_connected(),
+            yt_auth_challenge: None,
+            yt_auth_loading: false,
+            yt_skip_prompt_open: false,
+            yt_skip_prompt_dismissed: false,
+            yt_skip_prompt_rev: 0,
+            queue: Vec::new(),
+            current_track: None,
+            is_playing: false,
+            shuffle: false,
+            repeat: false,
+            position_ms: 0,
+            display_pos_ms: 0.0,
+            anim_time_s: 0.0,
+            lyrics_scroll_y: 200.0,
+            lyrics_scroll_vel: 0.0,
+            lyrics_scroll_init: false,
+            lyrics_manual_offset: 0.0,
+            lyrics_last_scroll: None,
+            lyrics_line_focus: HashMap::new(),
+            lyrics_wave_line: None,
+            lyrics_wave_pos: -3.0,
+            last_tick: Instant::now(),
+            volume: 0.78,
+            muted: false,
+            last_volume: 0.78,
+            seeking: false,
+            seek_bounds: None,
+            dragging_volume: false,
+            volume_bounds: None,
+            current_lyrics: None,
+            lyrics_loading: false,
+            lyrics_error: None,
+            image_cache: HashMap::new(),
+            ambient_cache: HashMap::new(),
+            image_inflight: HashSet::new(),
+            toast: None,
+            tray_open: false,
+            tray_anim_rev: 0,
+            tray_view: TrayView::Menu,
+            tray_view_rev: 0,
+            fx_speed: 1.0,
+            fx_pitch_st: 0.0,
+            fx_link_speed_pitch: true,
+            fx_keep_across_tracks: true,
+            fx_reverb: false,
+            fx_speed_bounds: None,
+            fx_pitch_bounds: None,
+            dragging_speed: false,
+            dragging_pitch: false,
+            eq_enabled: false,
+            eq_bands: [0.0; 10],
+            eq_preset_name: "Flat",
+            eq_category: EqCategory::Enhance,
+            eq_band_bounds: [None; 10],
+            dragging_eq_band: None,
+            visual_open: false,
+            visual_lyrics_mode: VisualLyricsMode::Tunnel,
+            pending_visual_mode: None,
+            visual_mode_rev: 0,
+            queue_open: false,
+            queue_anim_rev: 0,
+            context_menu: None,
+            context_menu_rev: 0,
+            settings_anim_rev: 1,
+            seek_hover: false,
+            vol_hover: false,
+            viewport_w: 1160.0,
+            viewport_h: 740.0,
+        };
+
+        this.ensure_user_avatar_loaded(cx);
+        this.load_initial_data(cx);
+        this.start_playback_ticker(cx);
+        this
+    }
+
+    pub fn set_session(&mut self, token: String, user: UserProfile, cx: &mut Context<Self>) {
+        self.token = token;
+        self.user = user;
+        self.sync_settings_inputs(cx);
+        self.ensure_user_avatar_loaded(cx);
+        self.load_initial_data(cx);
+        cx.notify();
+    }
+}
+
+impl Render for HomeView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.media_bridge.is_none() {
+            let hwnd = raw_window_handle::HasWindowHandle::window_handle(window)
+                .ok()
+                .and_then(|wh| match wh.as_raw() {
+                    raw_window_handle::RawWindowHandle::Win32(h) => {
+                        Some(h.hwnd.get() as *mut std::ffi::c_void)
+                    }
+                    _ => None,
+                });
+            self.media_bridge = Some(SystemMediaBridge::new(hwnd));
+            self.sync_system_media();
+        }
+        let vp = window.viewport_size();
+        let vw: f32 = vp.width.into();
+        let vh: f32 = vp.height.into();
+        if vw > 100.0 && vh > 100.0 {
+            self.viewport_w = vw;
+            self.viewport_h = vh;
+        }
+        let page_rev = self.page_anim_rev;
+
+        div()
+            .relative()
+            .size_full()
+            .font_family(FONT_UI)
+            .bg(color(BG_WHITE))
+            .flex()
+            .flex_col()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
+                if this.seeking {
+                    this.seek_from_mouse_x(ev.position.x, cx);
+                }
+                if this.dragging_volume {
+                    this.volume_from_mouse_x(ev.position.x, cx);
+                }
+                if this.dragging_speed {
+                    this.speed_from_mouse_x(ev.position.x, cx);
+                }
+                if this.dragging_pitch {
+                    this.pitch_from_mouse_x(ev.position.x, cx);
+                }
+                if let Some(band_idx) = this.dragging_eq_band {
+                    this.eq_band_from_mouse_y(band_idx, ev.position.y, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
+                    if this.seeking
+                        || this.dragging_volume
+                        || this.dragging_speed
+                        || this.dragging_pitch
+                        || this.dragging_eq_band.is_some()
+                    {
+                        this.seeking = false;
+                        this.dragging_volume = false;
+                        this.dragging_speed = false;
+                        this.dragging_pitch = false;
+                        this.dragging_eq_band = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            // Dedicated Visual Lyrics Stage OR Classic Ambient Lyrics Theater OR Pure-White App Shell
+            .child(if self.visual_open {
+                self.render_visual_lyrics_stage(cx).into_any_element()
+            } else if self.lyrics_open {
+                self.render_lyrics_theater(cx).into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(color(BG_WHITE))
+                    .child(self.render_top_bar(false, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("main-content-scroll")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .bg(color(BG_WHITE))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_shrink_0()
+                                            .child(match self.page {
+                                                Page::Home => {
+                                                    self.render_home_page(cx).into_any_element()
+                                                }
+                                                Page::Search => {
+                                                    self.render_search_page(cx).into_any_element()
+                                                }
+                                                Page::Artist(_) => {
+                                                    self.render_artist_page(cx).into_any_element()
+                                                }
+                                                Page::Album(_) => self
+                                                    .render_collection_page(true, cx)
+                                                    .into_any_element(),
+                                                Page::ExternalPlaylist(_) => self
+                                                    .render_collection_page(false, cx)
+                                                    .into_any_element(),
+                                                Page::Library => {
+                                                    self.render_library_page(cx).into_any_element()
+                                                }
+                                                Page::LikedSongs => self
+                                                    .render_liked_songs_page(cx)
+                                                    .into_any_element(),
+                                                Page::Playlist(_) => {
+                                                    self.render_playlist_page(cx).into_any_element()
+                                                }
+                                                Page::Import => {
+                                                    self.render_import_page(cx).into_any_element()
+                                                }
+                                                Page::Wrapped => {
+                                                    self.render_wrapped_page(cx).into_any_element()
+                                                }
+                                                Page::Settings => {
+                                                    self.render_settings_page(cx).into_any_element()
+                                                }
+                                            })
+                                            // Smooth GPU page transition animation on every navigation!
+                                            .with_animation(
+                                                ElementId::Name(
+                                                    format!("page-enter-{page_rev}").into(),
+                                                ),
+                                                Animation::new(Duration::from_millis(210)),
+                                                |el, delta| {
+                                                    let ease = 1.0 - (1.0 - delta).powi(3);
+                                                    el.opacity(ease)
+                                                        .pt(px((1.0 - ease) * 10.0))
+                                                },
+                                            ),
+                                    ),
+                            )
+                            // Slide-in Up Next / Queue Drawer!
+                            .when(self.queue_open, |d| d.child(self.render_queue_drawer(cx))),
+                    )
+                    .child(self.render_player_bar(cx))
+                    .into_any_element()
+            })
+            // Windows-Style Studio Tools Tray Popover (Speed, Pitch, Reverb & Future Tools)
+            .when(self.tray_open && !self.lyrics_open && !self.visual_open, |d| {
+                d.child(self.render_tools_tray_popover(cx))
+            })
+            // Right-Click Floating Context Menu
+            .when_some(self.context_menu.clone(), |d, menu| {
+                d.child(self.render_context_menu(menu, cx))
+            })
+            // Animated YouTube Reliability Popup when a track skips prematurely
+            .when(self.yt_skip_prompt_open && !self.yt_connected, |d| {
+                let rev = self.yt_skip_prompt_rev;
+                d.child(
+                    div()
+                        .id("yt-skip-popup")
+                        .absolute()
+                        .bottom(px(98.0))
+                        .right(px(24.0))
+                        .w(px(360.0))
+                        .p(px(18.0))
+                        .rounded(px(18.0))
+                        .bg(color(BG_WHITE))
+                        .border_1()
+                        .border_color(color(BORDER_DEFAULT))
+                        .shadow(vec![
+                            make_shadow(0x111114, 0.16, 12.0, 32.0),
+                            make_shadow(BRAND_PRIMARY, 0.08, 4.0, 14.0),
+                        ])
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .size(px(34.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(10.0))
+                                                .bg(color(BRAND_TINT))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg()
+                                                        .path("icons/sparkles.svg")
+                                                        .size(px(16.0))
+                                                        .text_color(color(BRAND_PRIMARY)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_DISPLAY)
+                                                        .text_size(px(14.5))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("The music is skipping itself?"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .line_height(px(17.5))
+                                                        .text_color(color(TEXT_SECONDARY))
+                                                        .child("Login to your YouTube account for better reliability."),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("yt-skip-popup-close")
+                                        .size(px(24.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(7.0))
+                                        .hover(|s| s.bg(color(BG_SUBTLE)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _ev, _win, cx| {
+                                            this.yt_skip_prompt_open = false;
+                                            this.yt_skip_prompt_dismissed = true;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/x.svg")
+                                                .size(px(13.0))
+                                                .text_color(color(TEXT_MUTED)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    self.render_secondary_btn(
+                                        "yt-skip-popup-later",
+                                        "Later",
+                                        None,
+                                    )
+                                    .h(px(34.0))
+                                    .px(px(12.0))
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.yt_skip_prompt_open = false;
+                                        this.yt_skip_prompt_dismissed = true;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    self.render_primary_btn(
+                                        "yt-skip-popup-connect",
+                                        "Connect YouTube",
+                                        Some("icons/youtube.svg"),
+                                    )
+                                    .h(px(34.0))
+                                    .px(px(14.0))
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.yt_skip_prompt_open = false;
+                                        this.set_lyrics_open(false, cx);
+                                        this.settings_section = SettingsSection::Integrations;
+                                        this.navigate(Page::Settings, cx);
+                                        this.start_youtube_connect(cx);
+                                    })),
+                                ),
+                        )
+                        .with_animation(
+                            ElementId::Name(format!("yt-skip-enter-{rev}").into()),
+                            Animation::new(Duration::from_millis(280)),
+                            |el, delta| {
+                                let ease = 1.0 - (1.0 - delta).powi(3);
+                                el.opacity(ease)
+                                    .bottom(px(98.0 - (1.0 - ease) * 18.0))
+                            },
+                        ),
+                )
+            })
+            // Floating Toast notification
+            .when_some(self.toast.clone(), |d, (msg, is_err)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(94.0))
+                        .right(px(24.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(if is_err {
+                            color(DANGER)
+                        } else {
+                            color(TEXT_PRIMARY)
+                        })
+                        .shadow(vec![make_shadow(0x111114, 0.22, 6.0, 18.0)])
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded_full()
+                                .bg(if is_err {
+                                    color(TEXT_ON_BRAND)
+                                } else {
+                                    color(SUCCESS)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(TEXT_ON_BRAND))
+                                .child(msg),
+                        ),
+                )
+            })
+    }
+}
