@@ -941,6 +941,540 @@ pub fn fetch_genre_tracks(genre_name: &str, limit: usize) -> Result<Vec<(String,
     Ok(tracks)
 }
 
+// ─── Rich Multi-Entity Discovery: Artists, Albums & External Playlists ────────
+
+#[derive(Debug, Clone)]
+pub struct YtmArtistSummary {
+    pub browse_id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct YtmAlbumSummary {
+    pub browse_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct YtmPlaylistSummary {
+    pub browse_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct YtmSearchBundle {
+    pub artists: Vec<YtmArtistSummary>,
+    pub albums: Vec<YtmAlbumSummary>,
+    pub playlists: Vec<YtmPlaylistSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct YtmArtistDetail {
+    #[allow(dead_code)]
+    pub browse_id: String,
+    pub name: String,
+    pub subscribers: Option<String>,
+    pub monthly_listeners: Option<String>,
+    pub description: Option<String>,
+    pub banner_url: Option<String>,
+    pub top_songs: Vec<(String, ApiTrack)>,
+    pub albums: Vec<YtmAlbumSummary>,
+    pub singles: Vec<YtmAlbumSummary>,
+    pub playlists: Vec<YtmPlaylistSummary>,
+    pub related_artists: Vec<YtmArtistSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct YtmCollectionDetail {
+    #[allow(dead_code)]
+    pub browse_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub second_subtitle: Option<String>,
+    pub artist_name: Option<String>,
+    pub artist_browse_id: Option<String>,
+    pub cover_url: Option<String>,
+    pub tracks: Vec<(String, ApiTrack)>,
+}
+
+fn upgrade_ytm_thumb(url: &str, size: u32) -> String {
+    if let Some(idx) = url.find("=w") {
+        format!("{}=w{size}-h{size}-l90-rj", &url[..idx])
+    } else {
+        url.to_string()
+    }
+}
+
+fn ytm_post(endpoint: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut res = http_agent(12)
+        .post(&format!(
+            "https://music.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"
+        ))
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .header("Origin", "https://music.youtube.com")
+        .send_json(body)
+        .map_err(|e| format!("YouTube Music request failed: {e}"))?;
+    if !(200..300).contains(&res.status().as_u16()) {
+        return Err(format!("YouTube Music HTTP {}", res.status().as_u16()));
+    }
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    serde_json::from_str(&text).map_err(|_| "Invalid YouTube Music JSON response".to_string())
+}
+
+fn ytm_client_ctx() -> serde_json::Value {
+    serde_json::json!({
+        "client": {
+            "clientName": "WEB_REMIX",
+            "clientVersion": "1.20250317.01.00",
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+fn join_runs(val: Option<&serde_json::Value>) -> String {
+    val.and_then(|v| v.get("runs"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn last_thumb_url(val: Option<&serde_json::Value>, size: u32) -> Option<String> {
+    val.and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|v| v.as_str())
+        .map(|u| upgrade_ytm_thumb(u, size))
+}
+
+fn collect_list_entities(
+    val: &serde_json::Value,
+    want_page_type: &str,
+    out: &mut Vec<(String, String, String, Option<String>)>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("musicResponsiveListItemRenderer") {
+                let bid = r
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(|v| v.as_str());
+                let ptype = r
+                    .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(bid) = bid {
+                    if ptype == want_page_type && seen.insert(bid.to_string()) {
+                        let cols = r.get("flexColumns").and_then(|v| v.as_array());
+                        let title = join_runs(
+                            cols.and_then(|c| c.first())
+                                .and_then(|c0| c0.pointer("/musicResponsiveListItemFlexColumnRenderer/text")),
+                        );
+                        let subtitle = join_runs(
+                            cols.and_then(|c| c.get(1))
+                                .and_then(|c1| c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text")),
+                        );
+                        let thumb = last_thumb_url(
+                            r.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"),
+                            544,
+                        );
+                        if !title.is_empty() {
+                            out.push((bid.to_string(), title, subtitle, thumb));
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_list_entities(v, want_page_type, out, seen);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_list_entities(v, want_page_type, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Search Artists, Albums, and Community Playlists in parallel via YouTube Music WEB_REMIX.
+pub fn search_rich_entities(query: &str) -> YtmSearchBundle {
+    let q = query.trim().to_string();
+    if q.is_empty() {
+        return YtmSearchBundle::default();
+    }
+
+    let q1 = q.clone();
+    let t_artists = std::thread::spawn(move || {
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(j) = ytm_post(
+            "search",
+            &serde_json::json!({
+                "context": ytm_client_ctx(),
+                "query": q1,
+                "params": "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
+            }),
+        ) {
+            collect_list_entities(&j, "MUSIC_PAGE_TYPE_ARTIST", &mut items, &mut seen);
+        }
+        items
+            .into_iter()
+            .take(12)
+            .map(|(browse_id, name, subtitle, avatar_url)| YtmArtistSummary {
+                browse_id,
+                name,
+                subtitle,
+                avatar_url,
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let q2 = q.clone();
+    let t_albums = std::thread::spawn(move || {
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(j) = ytm_post(
+            "search",
+            &serde_json::json!({
+                "context": ytm_client_ctx(),
+                "query": q2,
+                "params": "EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D"
+            }),
+        ) {
+            collect_list_entities(&j, "MUSIC_PAGE_TYPE_ALBUM", &mut items, &mut seen);
+        }
+        items
+            .into_iter()
+            .take(16)
+            .map(|(browse_id, title, subtitle, cover_url)| YtmAlbumSummary {
+                browse_id,
+                title,
+                subtitle,
+                cover_url,
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let t_playlists = std::thread::spawn(move || {
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(j) = ytm_post(
+            "search",
+            &serde_json::json!({
+                "context": ytm_client_ctx(),
+                "query": q,
+                "params": "EgeKAQQoAEABagoQAxAEEAkQBRAK"
+            }),
+        ) {
+            collect_list_entities(&j, "MUSIC_PAGE_TYPE_PLAYLIST", &mut items, &mut seen);
+        }
+        items
+            .into_iter()
+            .take(16)
+            .map(|(browse_id, title, subtitle, cover_url)| YtmPlaylistSummary {
+                browse_id,
+                title,
+                subtitle,
+                cover_url,
+            })
+            .collect::<Vec<_>>()
+    });
+
+    YtmSearchBundle {
+        artists: t_artists.join().unwrap_or_default(),
+        albums: t_albums.join().unwrap_or_default(),
+        playlists: t_playlists.join().unwrap_or_default(),
+    }
+}
+
+fn find_first_object<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
+            }
+            for v in map.values() {
+                if let Some(found) = find_first_object(v, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = find_first_object(v, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn collect_artist_shelves(
+    val: &serde_json::Value,
+    top_songs: &mut Vec<(String, ApiTrack)>,
+    albums: &mut Vec<YtmAlbumSummary>,
+    singles: &mut Vec<YtmAlbumSummary>,
+    playlists: &mut Vec<YtmPlaylistSummary>,
+    related_artists: &mut Vec<YtmArtistSummary>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(shelf) = map.get("musicShelfRenderer") {
+                let mut seen = std::collections::HashSet::new();
+                collect_playlist_browse_tracks(shelf, top_songs, &mut seen);
+            }
+            if let Some(carousel) = map.get("musicCarouselShelfRenderer") {
+                let shelf_title = join_runs(
+                    carousel.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title"),
+                )
+                .to_lowercase();
+                if let Some(contents) = carousel.get("contents").and_then(|v| v.as_array()) {
+                    for item in contents {
+                        let Some(r) = item.get("musicTwoRowItemRenderer") else {
+                            continue;
+                        };
+                        let Some(bid) = r
+                            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                            .and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        let title = join_runs(r.get("title"));
+                        let subtitle = join_runs(r.get("subtitle"));
+                        let cover = last_thumb_url(
+                            r.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails"),
+                            544,
+                        );
+                        if title.is_empty() {
+                            continue;
+                        }
+                        if shelf_title.contains("album") {
+                            albums.push(YtmAlbumSummary {
+                                browse_id: bid.to_string(),
+                                title,
+                                subtitle,
+                                cover_url: cover,
+                            });
+                        } else if shelf_title.contains("single") {
+                            singles.push(YtmAlbumSummary {
+                                browse_id: bid.to_string(),
+                                title,
+                                subtitle,
+                                cover_url: cover,
+                            });
+                        } else if shelf_title.contains("featured")
+                            || shelf_title.contains("playlist")
+                        {
+                            if bid.starts_with("VL") {
+                                playlists.push(YtmPlaylistSummary {
+                                    browse_id: bid.to_string(),
+                                    title,
+                                    subtitle,
+                                    cover_url: cover,
+                                });
+                            }
+                        } else if shelf_title.contains("fans") || shelf_title.contains("similar") {
+                            related_artists.push(YtmArtistSummary {
+                                browse_id: bid.to_string(),
+                                name: title,
+                                subtitle,
+                                avatar_url: cover,
+                            });
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_artist_shelves(v, top_songs, albums, singles, playlists, related_artists);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_artist_shelves(v, top_songs, albums, singles, playlists, related_artists);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fetch full Artist page: banner, subscribers/monthly listeners, bio, top songs, albums, singles,
+/// featured playlists, and related artists!
+pub fn fetch_artist_by_name(name: &str) -> Result<YtmArtistDetail, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Empty artist name".into());
+    }
+    let j = ytm_post(
+        "search",
+        &serde_json::json!({
+            "context": ytm_client_ctx(),
+            "query": trimmed,
+            "params": "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
+        }),
+    )?;
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_list_entities(&j, "MUSIC_PAGE_TYPE_ARTIST", &mut items, &mut seen);
+    let picked = items
+        .iter()
+        .find(|(_, n, _, _)| n.eq_ignore_ascii_case(trimmed))
+        .or_else(|| items.first())
+        .ok_or_else(|| format!("Artist \"{trimmed}\" not found"))?;
+    fetch_artist_detail(&picked.0)
+}
+
+pub fn fetch_artist_detail(browse_id: &str) -> Result<YtmArtistDetail, String> {
+    let json = ytm_post(
+        "browse",
+        &serde_json::json!({
+            "context": ytm_client_ctx(),
+            "browseId": browse_id
+        }),
+    )?;
+
+    let header = json
+        .pointer("/header/musicImmersiveHeaderRenderer")
+        .or_else(|| json.pointer("/header/musicVisualHeaderRenderer"))
+        .ok_or_else(|| "Artist not found.".to_string())?;
+
+    let name = join_runs(header.get("title"));
+    let subscribers = {
+        let s = join_runs(
+            header.pointer("/subscriptionButton/subscribeButtonRenderer/subscriberCountText"),
+        );
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let monthly_listeners = {
+        let m = join_runs(header.get("monthlyListenerCount"));
+        if m.is_empty() { None } else { Some(m) }
+    };
+    let description = {
+        let d = join_runs(header.get("description"));
+        if d.is_empty() { None } else { Some(d) }
+    };
+    let banner_url = header
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let mut top_songs = Vec::new();
+    let mut albums = Vec::new();
+    let mut singles = Vec::new();
+    let mut playlists = Vec::new();
+    let mut related_artists = Vec::new();
+    collect_artist_shelves(
+        &json,
+        &mut top_songs,
+        &mut albums,
+        &mut singles,
+        &mut playlists,
+        &mut related_artists,
+    );
+
+    Ok(YtmArtistDetail {
+        browse_id: browse_id.to_string(),
+        name,
+        subscribers,
+        monthly_listeners,
+        description,
+        banner_url,
+        top_songs,
+        albums,
+        singles,
+        playlists,
+        related_artists,
+    })
+}
+
+/// Fetch full Album (`MPREb_...`) or External Playlist (`VL...`) page with metadata and full tracklist!
+pub fn fetch_collection_detail(browse_id: &str) -> Result<YtmCollectionDetail, String> {
+    let json = ytm_post(
+        "browse",
+        &serde_json::json!({
+            "context": ytm_client_ctx(),
+            "browseId": browse_id
+        }),
+    )?;
+
+    let header = find_first_object(&json, "musicResponsiveHeaderRenderer")
+        .or_else(|| find_first_object(&json, "musicDetailHeaderRenderer"))
+        .ok_or_else(|| "Collection not found.".to_string())?;
+
+    let title = join_runs(header.get("title"));
+    let subtitle = join_runs(header.get("subtitle"));
+    let second_subtitle = {
+        let s = join_runs(header.get("secondSubtitle"));
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let artist_name = {
+        let a = join_runs(header.get("straplineTextOne"));
+        if a.is_empty() { None } else { Some(a) }
+    };
+    let artist_browse_id = header
+        .pointer("/straplineTextOne/runs/0/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let cover_url = last_thumb_url(
+        header
+            .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+            .or_else(|| header.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")),
+        544,
+    );
+
+    let mut tracks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_playlist_browse_tracks(&json, &mut tracks, &mut seen);
+
+    // Album tracks in YTM omit per-track cover & sometimes artist — inherit cleanly from album header!
+    let is_album = browse_id.starts_with("MPREb_");
+    for (_, t) in &mut tracks {
+        if t.cover_url.is_none() {
+            t.cover_url = cover_url.clone();
+        }
+        if is_album {
+            t.album = Some(title.clone());
+            if (t.artists.is_empty() || t.artists[0] == "Unknown artist")
+                && artist_name.is_some()
+            {
+                t.artists = vec![artist_name.clone().unwrap()];
+            }
+        }
+    }
+
+    Ok(YtmCollectionDetail {
+        browse_id: browse_id.to_string(),
+        title,
+        subtitle,
+        second_subtitle,
+        artist_name,
+        artist_browse_id,
+        cover_url,
+        tracks,
+    })
+}
+
 fn collect_stream_candidates(
     json: &serde_json::Value,
     _quality: &str,
@@ -1445,5 +1979,57 @@ mod tests {
             assert!(sr >= 44_100.0, "{title} decoded at low sample rate {sr}Hz!");
             assert!(decoded_secs > 120.0, "{title} decoded only {decoded_secs:.2}s");
         }
+    }
+
+    #[test]
+    fn test_live_rich_discovery() {
+        let bundle = search_rich_entities("Tame Impala");
+        println!(
+            "Search bundle: {} artists, {} albums, {} playlists",
+            bundle.artists.len(),
+            bundle.albums.len(),
+            bundle.playlists.len()
+        );
+        assert!(!bundle.artists.is_empty(), "expected artists");
+        assert!(!bundle.albums.is_empty(), "expected albums");
+        assert!(!bundle.playlists.is_empty(), "expected playlists");
+
+        let art_id = bundle.artists[0].browse_id.clone();
+        let artist = fetch_artist_detail(&art_id).expect("artist detail");
+        println!(
+            "Artist: {} | subs={:?} | monthly={:?} | top_songs={} | albums={} | singles={} | playlists={} | related={}",
+            artist.name,
+            artist.subscribers,
+            artist.monthly_listeners,
+            artist.top_songs.len(),
+            artist.albums.len(),
+            artist.singles.len(),
+            artist.playlists.len(),
+            artist.related_artists.len()
+        );
+        assert!(!artist.top_songs.is_empty(), "expected artist top songs");
+        assert!(!artist.albums.is_empty(), "expected artist albums");
+
+        let alb_id = bundle.albums[0].browse_id.clone();
+        let album = fetch_collection_detail(&alb_id).expect("album detail");
+        println!(
+            "Album: {} | artist={:?} ({:?}) | sub={} | tracks={}",
+            album.title,
+            album.artist_name,
+            album.artist_browse_id,
+            album.subtitle,
+            album.tracks.len()
+        );
+        assert!(!album.tracks.is_empty(), "expected album tracks");
+
+        let pl_id = bundle.playlists[0].browse_id.clone();
+        let playlist = fetch_collection_detail(&pl_id).expect("playlist detail");
+        println!(
+            "Playlist: {} | sub={} | tracks={}",
+            playlist.title,
+            playlist.subtitle,
+            playlist.tracks.len()
+        );
+        assert!(!playlist.tracks.is_empty(), "expected playlist tracks");
     }
 }
