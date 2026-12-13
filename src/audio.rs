@@ -1,11 +1,12 @@
-use rodio::{OutputStream, Sink, Source};
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -968,6 +969,37 @@ pub struct AudioEngine {
     fx: Arc<AudioFxShared>,
 }
 
+fn current_default_output_name() -> Option<String> {
+    rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+}
+
+fn spawn_sink_for_bytes(
+    handle: &OutputStreamHandle,
+    bytes: &[u8],
+    volume: f32,
+    start_ms: u64,
+    should_play: bool,
+    fx: &Arc<AudioFxShared>,
+    pos_c: &Arc<AtomicU64>,
+) -> Option<Sink> {
+    let source = SymphoniaSource::from_bytes(bytes.to_vec()).ok()?;
+    let new_sink = Sink::try_new(handle).ok()?;
+    let mut fx_source = FxSource::new(source, Arc::clone(fx), Arc::clone(pos_c));
+    if start_ms > 0 {
+        let _ = fx_source.try_seek(Duration::from_millis(start_ms));
+    }
+    new_sink.set_volume(volume.clamp(0.0, 1.5));
+    new_sink.append(fx_source);
+    if should_play {
+        new_sink.play();
+    } else {
+        new_sink.pause();
+    }
+    Some(new_sink)
+}
+
 impl AudioEngine {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<AudioCmd>();
@@ -986,10 +1018,13 @@ impl AudioEngine {
         thread::Builder::new()
             .name("loom-audio".into())
             .spawn(move || {
-                let Ok((_stream, stream_handle)) = OutputStream::try_default() else {
-                    return;
-                };
+                let mut stream_pair: Option<(OutputStream, OutputStreamHandle)> =
+                    OutputStream::try_default().ok();
+                let mut active_device_name = current_default_output_name();
                 let mut sink: Option<Sink> = None;
+                let mut current_bytes: Option<Vec<u8>> = None;
+                let mut current_volume: f32 = 0.85;
+                let mut last_device_check = Instant::now();
 
                 loop {
                     while let Ok(cmd) = rx.try_recv() {
@@ -1000,27 +1035,39 @@ impl AudioEngine {
                                 }
                                 fin_c.store(false, Ordering::SeqCst);
                                 pos_c.store(0, Ordering::SeqCst);
+                                current_volume = volume.clamp(0.0, 1.5);
 
-                                match SymphoniaSource::from_bytes(bytes) {
-                                    Ok(source) => {
-                                        if let Ok(new_sink) = Sink::try_new(&stream_handle) {
-                                            let fx_source = FxSource::new(
-                                                source,
-                                                Arc::clone(&fx_c),
-                                                Arc::clone(&pos_c),
-                                            );
-                                            new_sink.set_volume(volume.clamp(0.0, 1.5));
-                                            new_sink.append(fx_source);
-                                            new_sink.play();
-                                            has_c.store(true, Ordering::SeqCst);
-                                            playing_c.store(true, Ordering::SeqCst);
-                                            sink = Some(new_sink);
-                                        }
-                                    }
-                                    Err(_) => {
+                                // Always pick up the latest Windows default output device on new track
+                                let latest_dev = current_default_output_name();
+                                if stream_pair.is_none() || latest_dev != active_device_name {
+                                    drop(stream_pair.take());
+                                    stream_pair = OutputStream::try_default().ok();
+                                    active_device_name = latest_dev;
+                                }
+
+                                if let Some((_, ref handle)) = stream_pair {
+                                    if let Some(new_sink) = spawn_sink_for_bytes(
+                                        handle,
+                                        &bytes,
+                                        current_volume,
+                                        0,
+                                        true,
+                                        &fx_c,
+                                        &pos_c,
+                                    ) {
+                                        current_bytes = Some(bytes);
+                                        has_c.store(true, Ordering::SeqCst);
+                                        playing_c.store(true, Ordering::SeqCst);
+                                        sink = Some(new_sink);
+                                    } else {
+                                        current_bytes = None;
                                         has_c.store(false, Ordering::SeqCst);
                                         playing_c.store(false, Ordering::SeqCst);
                                     }
+                                } else {
+                                    current_bytes = Some(bytes);
+                                    has_c.store(false, Ordering::SeqCst);
+                                    playing_c.store(false, Ordering::SeqCst);
                                 }
                             }
                             AudioCmd::Play => {
@@ -1042,14 +1089,16 @@ impl AudioEngine {
                                 }
                             }
                             AudioCmd::SetVolume(vol) => {
+                                current_volume = vol.clamp(0.0, 1.5);
                                 if let Some(s) = &sink {
-                                    s.set_volume(vol.clamp(0.0, 1.5));
+                                    s.set_volume(current_volume);
                                 }
                             }
                             AudioCmd::Stop => {
                                 if let Some(old) = sink.take() {
                                     old.stop();
                                 }
+                                current_bytes = None;
                                 has_c.store(false, Ordering::SeqCst);
                                 playing_c.store(false, Ordering::SeqCst);
                                 pos_c.store(0, Ordering::SeqCst);
@@ -1058,11 +1107,54 @@ impl AudioEngine {
                         }
                     }
 
-                    if let Some(s) = &sink {
-                        if s.empty() {
-                            if has_c.swap(false, Ordering::SeqCst) {
-                                playing_c.store(false, Ordering::SeqCst);
-                                fin_c.store(true, Ordering::SeqCst);
+                    // Hot-swap audio output automatically whenever Windows default playback device changes
+                    // (e.g. switching Headphones <-> Speakers, unplugging headset, connecting Bluetooth!)
+                    if last_device_check.elapsed() >= Duration::from_millis(400) {
+                        last_device_check = Instant::now();
+                        let latest_dev = current_default_output_name();
+                        if latest_dev != active_device_name || stream_pair.is_none() {
+                            let had_track = has_c.load(Ordering::SeqCst);
+                            let was_playing = playing_c.load(Ordering::SeqCst);
+                            let saved_pos_ms = pos_c.load(Ordering::SeqCst);
+
+                            if let Some(old) = sink.take() {
+                                old.stop();
+                            }
+                            stream_pair = None;
+
+                            if let Ok((new_stream, new_handle)) = OutputStream::try_default() {
+                                active_device_name = latest_dev;
+                                if had_track {
+                                    if let Some(ref bytes) = current_bytes {
+                                        if let Some(new_sink) = spawn_sink_for_bytes(
+                                            &new_handle,
+                                            bytes,
+                                            current_volume,
+                                            saved_pos_ms,
+                                            was_playing,
+                                            &fx_c,
+                                            &pos_c,
+                                        ) {
+                                            sink = Some(new_sink);
+                                            has_c.store(true, Ordering::SeqCst);
+                                            playing_c.store(was_playing, Ordering::SeqCst);
+                                            fin_c.store(false, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                                stream_pair = Some((new_stream, new_handle));
+                            }
+                        }
+                    }
+
+                    if stream_pair.is_some() {
+                        if let Some(s) = &sink {
+                            if s.empty() {
+                                if has_c.swap(false, Ordering::SeqCst) {
+                                    playing_c.store(false, Ordering::SeqCst);
+                                    fin_c.store(true, Ordering::SeqCst);
+                                    current_bytes = None;
+                                }
                             }
                         }
                     }
