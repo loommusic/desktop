@@ -233,6 +233,7 @@ struct CandidateVideo {
     #[allow(dead_code)]
     duration_ms: u64,
     score: i64,
+    artists: Vec<String>,
 }
 
 fn parse_duration_text(s: &str) -> Option<u64> {
@@ -306,10 +307,21 @@ fn collect_ytm_candidates(
                             score -= diff_sec.min(80);
                         }
                     }
+                    let artists = renderer
+                        .get("flexColumns")
+                        .and_then(|v| v.as_array())
+                        .and_then(|cols| cols.get(1))
+                        .and_then(|c1| {
+                            c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                        })
+                        .and_then(|v| v.as_array())
+                        .map(|runs| extract_artists_from_runs(Some(runs)))
+                        .unwrap_or_default();
                     out.push(CandidateVideo {
                         video_id: vid,
                         duration_ms: dur_ms,
                         score,
+                        artists,
                     });
                 }
             }
@@ -441,6 +453,7 @@ fn collect_web_video_candidates(
                             video_id: vid.to_string(),
                             duration_ms: dur_ms,
                             score,
+                            artists: Vec::new(),
                         });
                     }
                 }
@@ -470,12 +483,15 @@ fn collect_web_video_candidates(
     }
 }
 
-/// Find ordered fallback YouTube videoIds for a track (primary YTM official song + alternate
-/// standard YouTube official audio/video candidates in case the Topic track is LOGIN_REQUIRED!).
-pub fn find_youtube_video_candidates(track: &ApiTrack) -> Result<Vec<String>, String> {
+/// Find ordered fallback YouTube videoIds for a track along with full artist list
+/// (including featuring artists) from YouTube Music's official song metadata.
+fn find_youtube_video_candidates_with_meta(
+    track: &ApiTrack,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let artist = track.artists.first().map(String::as_str).unwrap_or("");
     let query = format!("{} {}", track.title, artist).trim().to_string();
     let mut results: Vec<String> = Vec::new();
+    let mut resolved_artists: Vec<String> = Vec::new();
 
     // 1. Primary: YouTube Music WEB_REMIX search filtered to official Songs
     let ytm_payload = serde_json::json!({
@@ -514,6 +530,9 @@ pub fn find_youtube_video_candidates(track: &ApiTrack) -> Result<Vec<String>, St
                     candidates.sort_by(|a, b| b.score.cmp(&a.score));
                     if let Some(best) = candidates.first() {
                         results.push(best.video_id.clone());
+                        if !best.artists.is_empty() {
+                            resolved_artists = best.artists.clone();
+                        }
                     }
                 }
             }
@@ -564,7 +583,161 @@ pub fn find_youtube_video_candidates(track: &ApiTrack) -> Result<Vec<String>, St
     if results.is_empty() {
         Err("No YouTube Music match found for this track.".into())
     } else {
-        Ok(results)
+        Ok((results, resolved_artists))
+    }
+}
+
+/// Find ordered fallback YouTube videoIds for a track (primary YTM official song + alternate
+/// standard YouTube official audio/video candidates in case the Topic track is LOGIN_REQUIRED!).
+pub fn find_youtube_video_candidates(track: &ApiTrack) -> Result<Vec<String>, String> {
+    find_youtube_video_candidates_with_meta(track).map(|(ids, _)| ids)
+}
+
+/// Split combined artist strings ("A & B") and extract "(feat. C)" / "(ft. C)" artists from track title.
+pub fn extract_feat_artists(title: &str, existing: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in existing {
+        for name in split_artist_names(raw) {
+            if !out.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+                out.push(name);
+            }
+        }
+    }
+    let lower = title.to_lowercase();
+    for marker in ["(feat. ", "(ft. ", "(feat ", "(ft ", "[feat. ", "[ft. "] {
+        if let Some(start) = lower.find(marker) {
+            let after = &title[start + marker.len()..];
+            let end_char = if marker.starts_with('[') { ']' } else { ')' };
+            let slice = after.split(end_char).next().unwrap_or(after);
+            for name in split_artist_names(slice) {
+                if !out.iter().any(|e| e.eq_ignore_ascii_case(&name)) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_ytm_songs_meta(
+    val: &serde_json::Value,
+    out: &mut Vec<(String, Vec<String>, String)>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(r) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(vid) = extract_ytm_video_id(r) {
+                    if seen.insert(vid.clone()) {
+                        let cols = r.get("flexColumns").and_then(|v| v.as_array());
+                        let title = cols
+                            .and_then(|c| c.first())
+                            .and_then(|c0| {
+                                c0.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                            })
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let artists = cols
+                            .and_then(|c| c.get(1))
+                            .and_then(|c1| {
+                                c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                            })
+                            .and_then(|v| v.as_array())
+                            .map(|runs| extract_artists_from_runs(Some(runs)))
+                            .unwrap_or_default();
+                        if !title.is_empty() && !artists.is_empty() {
+                            out.push((title, artists, vid));
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_ytm_songs_meta(v, out, seen);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                collect_ytm_songs_meta(v, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fast YouTube Music songs search returning (title, all_artists, video_id) for enriching catalog search results.
+pub fn search_ytm_songs_meta(query: &str) -> Vec<(String, Vec<String>, String)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(j) = ytm_post(
+        "search",
+        &serde_json::json!({
+            "context": ytm_client_ctx(),
+            "query": q,
+            "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+        }),
+    ) {
+        collect_ytm_songs_meta(&j, &mut out, &mut seen);
+    }
+    out
+}
+
+fn normalize_match_title(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let base = lower
+        .split('(')
+        .next()
+        .unwrap_or(&lower)
+        .split('[')
+        .next()
+        .unwrap_or(&lower);
+    base.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Enrich Loom catalog tracks with featuring artists from YouTube Music song search results.
+pub fn enrich_tracks_from_ytm(
+    tracks: &mut [ApiTrack],
+    ytm_songs: &[(String, Vec<String>, String)],
+) {
+    for t in tracks.iter_mut() {
+        let parsed = extract_feat_artists(&t.title, &t.artists);
+        if parsed.len() > t.artists.len() {
+            t.artists = parsed;
+        }
+        let norm_t = normalize_match_title(&t.title);
+        let primary_artist = t
+            .artists
+            .first()
+            .map(|a| a.to_lowercase())
+            .unwrap_or_default();
+        if norm_t.is_empty() || primary_artist.is_empty() {
+            continue;
+        }
+        if let Some((_, best_artists, _)) = ytm_songs.iter().find(|(yt_title, yt_artists, _)| {
+            if yt_artists.len() <= t.artists.len() {
+                return false;
+            }
+            let norm_y = normalize_match_title(yt_title);
+            let title_ok = norm_y == norm_t
+                || (norm_t.len() >= 4 && (norm_y.contains(&norm_t) || norm_t.contains(&norm_y)));
+            let artist_ok = yt_artists.iter().any(|a| {
+                let al = a.to_lowercase();
+                al == primary_artist || al.contains(&primary_artist) || primary_artist.contains(&al)
+            });
+            title_ok && artist_ok
+        }) {
+            t.artists = best_artists.clone();
+        }
     }
 }
 
@@ -583,10 +756,11 @@ pub fn resolve_track_audio_with_fallback(
     track: &ApiTrack,
     cached_vid: Option<String>,
     quality: &str,
-) -> Result<(String, ResolvedAudio, Vec<u8>), String> {
+) -> Result<(String, ResolvedAudio, Vec<u8>, Vec<String>), String> {
     let mut tried: Vec<String> = Vec::new();
     let mut last_err = "Could not resolve playable audio stream.".to_string();
     let mut best_partial: Option<(String, ResolvedAudio, Vec<u8>)> = None;
+    let mut resolved_artists: Vec<String> = Vec::new();
 
     let is_suspiciously_short = |resolved: &ResolvedAudio, bytes: &[u8]| -> bool {
         if resolved.is_partial_preview {
@@ -631,28 +805,106 @@ pub fn resolve_track_audio_with_fallback(
 
     if let Some(vid) = cached_vid {
         tried.push(vid.clone());
-        if let Some(full) = consider_candidate(vid, &mut best_partial, &mut last_err) {
-            return Ok(full);
+        if let Some((v, r, b)) = consider_candidate(vid, &mut best_partial, &mut last_err) {
+            return Ok((v, r, b, resolved_artists));
         }
     }
 
-    if let Ok(candidates) = find_youtube_video_candidates(track) {
+    if let Ok((candidates, ytm_artists)) = find_youtube_video_candidates_with_meta(track) {
+        if !ytm_artists.is_empty() {
+            resolved_artists = ytm_artists;
+        }
         for vid in candidates {
             if tried.contains(&vid) {
                 continue;
             }
             tried.push(vid.clone());
-            if let Some(full) = consider_candidate(vid, &mut best_partial, &mut last_err) {
-                return Ok(full);
+            if let Some((v, r, b)) = consider_candidate(vid, &mut best_partial, &mut last_err) {
+                return Ok((v, r, b, resolved_artists));
             }
         }
     }
 
-    if let Some(partial) = best_partial {
-        return Ok(partial);
+    if let Some((v, r, b)) = best_partial {
+        return Ok((v, r, b, resolved_artists));
     }
 
     Err(last_err)
+}
+
+fn split_artist_names(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Normalize common featuring separators (" & ", " feat. ", " ft. ", " x ") into commas
+    let normalized = trimmed
+        .replace(" & ", ", ")
+        .replace(" feat. ", ", ")
+        .replace(" Feat. ", ", ")
+        .replace(" FEAT. ", ", ")
+        .replace(" feat ", ", ")
+        .replace(" ft. ", ", ")
+        .replace(" Ft. ", ", ")
+        .replace(" FT. ", ", ")
+        .replace(" ft ", ", ")
+        .replace(" x ", ", ")
+        .replace(" X ", ", ");
+    let mut out: Vec<String> = Vec::new();
+    for part in normalized.split(',') {
+        let p = part.trim();
+        if !p.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(p)) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+fn extract_artists_from_runs(runs: Option<&Vec<serde_json::Value>>) -> Vec<String> {
+    let Some(runs) = runs else {
+        return Vec::new();
+    };
+    let mut before_bullet = String::new();
+    for run in runs {
+        let Some(txt) = run.get("text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if txt.contains('•') || txt.contains('·') {
+            let head = txt
+                .split('•')
+                .next()
+                .unwrap_or("")
+                .split('·')
+                .next()
+                .unwrap_or("");
+            before_bullet.push_str(head);
+            break;
+        }
+        before_bullet.push_str(txt);
+    }
+    let trimmed = before_bullet.trim();
+    if trimmed.eq_ignore_ascii_case("song") || trimmed.eq_ignore_ascii_case("video") {
+        // Sometimes YTM puts "Song • Artist1 & Artist2 • Album" -> take the second bullet segment!
+        let full: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|v| v.as_str()))
+            .collect();
+        if let Some(seg) = full
+            .split(['•', '·'])
+            .map(|s| s.trim())
+            .find(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("song")
+                    && !s.eq_ignore_ascii_case("video")
+                    && !s.to_lowercase().contains("plays")
+                    && !s.to_lowercase().contains("views")
+                    && parse_duration_text(s).is_none()
+            })
+        {
+            return split_artist_names(seg);
+        }
+    }
+    split_artist_names(trimmed)
 }
 
 fn collect_radio_panel_items(
@@ -671,13 +923,14 @@ fn collect_radio_panel_items(
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        let artist = r
-                            .pointer("/longBylineText/runs/0/text")
-                            .or_else(|| r.pointer("/shortBylineText/runs/0/text"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Unknown artist")
-                            .trim()
-                            .to_string();
+                        let mut artists = extract_artists_from_runs(
+                            r.pointer("/longBylineText/runs")
+                                .or_else(|| r.pointer("/shortBylineText/runs"))
+                                .and_then(|v| v.as_array()),
+                        );
+                        if artists.is_empty() {
+                            artists.push("Unknown artist".to_string());
+                        }
                         let dur_ms = r
                             .pointer("/lengthText/runs/0/text")
                             .and_then(|v| v.as_str())
@@ -702,7 +955,7 @@ fn collect_radio_panel_items(
                             let track = ApiTrack {
                                 id: format!("yt:{vid}"),
                                 title,
-                                artists: vec![artist],
+                                artists,
                                 album: None,
                                 duration_ms: dur_ms,
                                 cover_url,
@@ -837,15 +1090,16 @@ fn collect_playlist_browse_tracks(
                             .unwrap_or("")
                             .trim()
                             .to_string();
-                        let artist = cols
-                            .and_then(|c| c.get(1))
-                            .and_then(|c1| {
-                                c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
-                            })
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Unknown artist")
-                            .trim()
-                            .to_string();
+                        let mut artists = extract_artists_from_runs(
+                            cols.and_then(|c| c.get(1))
+                                .and_then(|c1| {
+                                    c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+                                })
+                                .and_then(|v| v.as_array()),
+                        );
+                        if artists.is_empty() {
+                            artists.push("Unknown artist".to_string());
+                        }
                         let mut texts = Vec::new();
                         collect_runs_text(r, &mut texts);
                         let dur_ms = texts
@@ -873,7 +1127,7 @@ fn collect_playlist_browse_tracks(
                                 ApiTrack {
                                     id: format!("yt:{vid}"),
                                     title,
-                                    artists: vec![artist],
+                                    artists,
                                     album: None,
                                     duration_ms: dur_ms,
                                     cover_url,

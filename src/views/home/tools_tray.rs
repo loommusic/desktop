@@ -14,6 +14,7 @@ impl HomeView {
             TrayView::AudioFx => 356.0,
             TrayView::Equalizer => 436.0,
             TrayView::VisualLyrics => 376.0,
+            TrayView::Sleeper => 332.0,
         };
 
         let speed_ratio = ((self.fx_speed - 0.50) / 1.00).clamp(0.0, 1.0);
@@ -447,6 +448,112 @@ impl HomeView {
                                                                     color(TEXT_MUTED)
                                                                 })
                                                                 .child(vis_badge),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/chevron-right.svg")
+                                                                .size(px(12.0))
+                                                                .text_color(color(TEXT_MUTED)),
+                                                        ),
+                                                )
+                                        })
+                                        // Compact Tile 4: Sleeper (Sleep Timer)
+                                        .child({
+                                            let slp_on = self.has_active_sleep_timer();
+                                            let slp_badge = if let Some(secs) = self.sleep_remaining_secs() {
+                                                let m = secs / 60;
+                                                let s = secs % 60;
+                                                format!("{m:02}:{s:02}")
+                                            } else if self.sleep_end_of_track {
+                                                "Track end".to_string()
+                                            } else {
+                                                "Off".to_string()
+                                            };
+                                            div()
+                                                .id("tray-menu-sleeper")
+                                                .w_full()
+                                                .h(px(46.0))
+                                                .px(px(10.0))
+                                                .rounded(px(13.0))
+                                                .bg(color(BG_WHITE))
+                                                .border_1()
+                                                .border_color(if slp_on {
+                                                    color(BRAND_PEACH)
+                                                } else {
+                                                    color(0xE2E4EE)
+                                                })
+                                                .shadow(vec![make_shadow(0x111114, 0.04, 1.5, 5.0)])
+                                                .hover(|s| {
+                                                    s.bg(color(0xFDFDFD))
+                                                        .border_color(color(BRAND_PRIMARY))
+                                                })
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                    this.set_tray_view(TrayView::Sleeper, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(30.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(9.0))
+                                                        .bg(if slp_on {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(BRAND_TINT)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/pause.svg")
+                                                                .size(px(14.0))
+                                                                .text_color(if slp_on {
+                                                                    color(TEXT_ON_BRAND)
+                                                                } else {
+                                                                    color(BRAND_PRIMARY)
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Sleeper"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .px(px(7.0))
+                                                                .py(px(2.0))
+                                                                .rounded_full()
+                                                                .bg(if slp_on {
+                                                                    color(BRAND_TINT)
+                                                                } else {
+                                                                    color(BG_SUBTLE)
+                                                                })
+                                                                .text_size(px(10.5))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(if slp_on {
+                                                                    color(BRAND_PRIMARY)
+                                                                } else {
+                                                                    color(TEXT_MUTED)
+                                                                })
+                                                                .child(slp_badge),
                                                         )
                                                         .child(
                                                             svg()
@@ -2169,6 +2276,292 @@ impl HomeView {
                                                             )
                                                     },
                                                 )),
+                                        )
+                                        .into_any_element()
+                                }
+                                TrayView::Sleeper => {
+                                    let slp_on = self.has_active_sleep_timer();
+                                    let rem_secs = self.sleep_remaining_secs();
+                                    let eot = self.sleep_end_of_track;
+                                    let presets_mins: [u64; 6] = [10, 15, 30, 45, 60, 90];
+
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(12.0))
+                                        // Header
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .id("tray-slp-back")
+                                                                .size(px(26.0))
+                                                                .rounded(px(8.0))
+                                                                .bg(color(BG_SUBTLE))
+                                                                .hover(|s| s.bg(color(BG_HOVER)))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _win, cx| {
+                                                                        this.set_tray_view(
+                                                                            TrayView::Menu,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    svg()
+                                                                        .path("icons/chevron-left.svg")
+                                                                        .size(px(13.0))
+                                                                        .text_color(color(
+                                                                            TEXT_PRIMARY,
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(FONT_DISPLAY)
+                                                                .text_size(px(14.5))
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .text_color(color(TEXT_PRIMARY))
+                                                                .child("Sleeper"),
+                                                        ),
+                                                )
+                                                .when(slp_on, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id("tray-slp-off")
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(color(crate::theme::DANGER_BG))
+                                                            .hover(|s| s.opacity(0.88))
+                                                            .cursor_pointer()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(DANGER))
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _win, cx| {
+                                                                    this.cancel_sleep_timer(cx);
+                                                                },
+                                                            ))
+                                                            .child("Turn Off"),
+                                                    )
+                                                }),
+                                        )
+                                        // Live Countdown Card
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .p(px(14.0))
+                                                .rounded(px(14.0))
+                                                .bg(if slp_on {
+                                                    color(BRAND_TINT)
+                                                } else {
+                                                    color(BG_ALABASTER)
+                                                })
+                                                .border_1()
+                                                .border_color(if slp_on {
+                                                    color(BRAND_PRIMARY)
+                                                } else {
+                                                    color(BORDER_SUBTLE)
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_DISPLAY)
+                                                        .text_size(px(if rem_secs.is_some() {
+                                                            28.0
+                                                        } else {
+                                                            16.0
+                                                        }))
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(if slp_on {
+                                                            color(BRAND_PRIMARY)
+                                                        } else {
+                                                            color(TEXT_PRIMARY)
+                                                        })
+                                                        .child(if let Some(secs) = rem_secs {
+                                                            let h = secs / 3600;
+                                                            let m = (secs % 3600) / 60;
+                                                            let s = secs % 60;
+                                                            if h > 0 {
+                                                                format!("{h}:{m:02}:{s:02}")
+                                                            } else {
+                                                                format!("{m:02}:{s:02}")
+                                                            }
+                                                        } else if eot {
+                                                            "End of current track".to_string()
+                                                        } else {
+                                                            "Timer Off".to_string()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_center()
+                                                        .text_size(px(11.5))
+                                                        .text_color(color(TEXT_MUTED))
+                                                        .child(if slp_on {
+                                                            "Music will fade out gently and pause automatically."
+                                                        } else {
+                                                            "Choose a duration to auto-pause before sleep."
+                                                        }),
+                                                )
+                                                .when(rem_secs.is_some(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .id("slp-minus-5")
+                                                                    .px(px(11.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BG_WHITE))
+                                                                    .border_1()
+                                                                    .border_color(color(
+                                                                        BORDER_DEFAULT,
+                                                                    ))
+                                                                    .hover(|s| s.bg(color(BG_SUBTLE)))
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.adjust_sleep_timer_mins(-5, cx);
+                                                                        },
+                                                                    ))
+                                                                    .child("-5 min"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("slp-plus-5")
+                                                                    .px(px(11.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(8.0))
+                                                                    .bg(color(BG_WHITE))
+                                                                    .border_1()
+                                                                    .border_color(color(
+                                                                        BORDER_DEFAULT,
+                                                                    ))
+                                                                    .hover(|s| s.bg(color(BG_SUBTLE)))
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _win, cx| {
+                                                                            this.adjust_sleep_timer_mins(5, cx);
+                                                                        },
+                                                                    ))
+                                                                    .child("+5 min"),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        // Quick Duration Presets
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(7.0))
+                                                .children(presets_mins.into_iter().map(|mins| {
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            format!("slp-pre-{mins}").into(),
+                                                        ))
+                                                        .w(px(92.0))
+                                                        .h(px(34.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(color(BG_WHITE))
+                                                        .border_1()
+                                                        .border_color(color(BORDER_DEFAULT))
+                                                        .hover(|s| {
+                                                            s.bg(color(BRAND_TINT))
+                                                                .border_color(color(BRAND_PRIMARY))
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _win, cx| {
+                                                                this.set_sleep_timer_mins(mins, cx);
+                                                            },
+                                                        ))
+                                                        .child(format!("{mins} min"))
+                                                })),
+                                        )
+                                        // End of Track Option
+                                        .child(
+                                            div()
+                                                .id("slp-end-of-track")
+                                                .w_full()
+                                                .h(px(38.0))
+                                                .px(px(12.0))
+                                                .rounded(px(11.0))
+                                                .bg(if eot {
+                                                    color(BRAND_PRIMARY)
+                                                } else {
+                                                    color(BG_WHITE)
+                                                })
+                                                .border_1()
+                                                .border_color(if eot {
+                                                    color(BRAND_PRIMARY)
+                                                } else {
+                                                    color(BORDER_DEFAULT)
+                                                })
+                                                .hover(|s| {
+                                                    if eot {
+                                                        s
+                                                    } else {
+                                                        s.bg(color(BRAND_TINT))
+                                                            .border_color(color(BRAND_PRIMARY))
+                                                    }
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_size(px(12.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if eot {
+                                                    color(TEXT_ON_BRAND)
+                                                } else {
+                                                    color(TEXT_PRIMARY)
+                                                })
+                                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                    this.set_sleep_end_of_track(cx);
+                                                }))
+                                                .child("Stop at end of current track"),
                                         )
                                         .into_any_element()
                                 }

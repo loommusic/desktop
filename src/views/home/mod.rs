@@ -142,6 +142,7 @@ enum TrayView {
     AudioFx,
     Equalizer,
     VisualLyrics,
+    Sleeper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +261,7 @@ pub struct HomeView {
     audio_loading: bool,
     play_request_id: u64,
     video_id_cache: HashMap<String, String>,
+    resolved_artists_cache: HashMap<String, Vec<String>>,
     yt_connected: bool,
     yt_auth_challenge: Option<DeviceAuthChallenge>,
     yt_auth_loading: bool,
@@ -305,6 +307,11 @@ pub struct HomeView {
     update_checking: bool,
     update_downloading: bool,
     update_anim_rev: u64,
+
+    // Sleep Timer (Sleeper)
+    sleep_timer_until: Option<Instant>,
+    sleep_end_of_track: bool,
+    sleep_last_displayed_sec: u64,
 
     // Toast notification
     toast: Option<(String, bool)>,
@@ -512,6 +519,7 @@ impl HomeView {
             audio_loading: false,
             play_request_id: 0,
             video_id_cache: HashMap::new(),
+            resolved_artists_cache: HashMap::new(),
             yt_connected: youtube::is_youtube_connected(),
             yt_auth_challenge: None,
             yt_auth_loading: false,
@@ -553,6 +561,9 @@ impl HomeView {
             update_checking: false,
             update_downloading: false,
             update_anim_rev: 0,
+            sleep_timer_until: None,
+            sleep_end_of_track: false,
+            sleep_last_displayed_sec: 0,
             toast: None,
             tray_open: false,
             tray_anim_rev: 0,

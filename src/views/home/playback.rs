@@ -572,10 +572,20 @@ impl HomeView {
 
     pub(super) fn play_track_local(
         &mut self,
-        track: ApiTrack,
+        mut track: ApiTrack,
         new_queue: Option<Vec<ApiTrack>>,
         cx: &mut Context<Self>,
     ) {
+        // Immediately split combined artist strings / extract "(feat. ...)" from title or cache
+        let parsed = youtube::extract_feat_artists(&track.title, &track.artists);
+        if parsed.len() > track.artists.len() {
+            track.artists = parsed;
+        }
+        if let Some(cached_artists) = self.resolved_artists_cache.get(&track.id) {
+            if cached_artists.len() > track.artists.len() {
+                track.artists = cached_artists.clone();
+            }
+        }
         if let Some(q) = new_queue {
             self.queue = q;
         }
@@ -628,9 +638,13 @@ impl HomeView {
         let tid_for_fallback = track_id.clone();
         let task = cx.background_executor().spawn(async move {
             match youtube::resolve_track_audio_with_fallback(&track_for_yt, cached_vid, &quality) {
-                Ok((vid, resolved, bytes)) => {
-                    Ok::<_, String>((vid, resolved.duration_ms, resolved.is_partial_preview, bytes))
-                }
+                Ok((vid, resolved, bytes, resolved_artists)) => Ok::<_, String>((
+                    vid,
+                    resolved.duration_ms,
+                    resolved.is_partial_preview,
+                    bytes,
+                    resolved_artists,
+                )),
                 Err(yt_err) => {
                     if !tid_for_fallback.starts_with("yt:") {
                         if let Ok(srv) = api::resolve_track_stream(
@@ -641,7 +655,13 @@ impl HomeView {
                             if let Ok(srv_bytes) =
                                 youtube::download_direct_url(&srv.url, srv.headers.as_ref())
                             {
-                                return Ok::<_, String>((String::new(), 0, false, srv_bytes));
+                                return Ok::<_, String>((
+                                    String::new(),
+                                    0,
+                                    false,
+                                    srv_bytes,
+                                    Vec::new(),
+                                ));
                             }
                         }
                     }
@@ -661,7 +681,7 @@ impl HomeView {
                 }
                 view.audio_loading = false;
                 match res {
-                    Ok((vid, stream_dur_ms, is_partial, bytes)) => {
+                    Ok((vid, stream_dur_ms, is_partial, bytes, resolved_artists)) => {
                         if is_partial {
                             if !view.yt_connected && !view.yt_skip_prompt_dismissed {
                                 view.yt_skip_prompt_open = true;
@@ -675,6 +695,30 @@ impl HomeView {
                             }
                         } else if !vid.is_empty() {
                             view.video_id_cache.insert(track_id.clone(), vid);
+                        }
+                        if resolved_artists.len() > 1 {
+                            view.resolved_artists_cache
+                                .insert(track_id.clone(), resolved_artists.clone());
+                            if let Some(cur) = &mut view.current_track {
+                                if cur.id == track_id && resolved_artists.len() > cur.artists.len()
+                                {
+                                    cur.artists = resolved_artists.clone();
+                                }
+                            }
+                            for list in [
+                                &mut view.recent_tracks,
+                                &mut view.queue,
+                                &mut view.search_results,
+                                &mut view.liked_tracks,
+                                &mut view.recommendations,
+                            ] {
+                                for t in list.iter_mut() {
+                                    if t.id == track_id && resolved_artists.len() > t.artists.len()
+                                    {
+                                        t.artists = resolved_artists.clone();
+                                    }
+                                }
+                            }
                         }
                         if let Some(cur) = &mut view.current_track {
                             if cur.duration_ms == 0 && stream_dur_ms > 0 {
@@ -1086,6 +1130,7 @@ impl HomeView {
             || self.fx_reverb
             || self.eq_enabled
             || self.visual_open
+            || self.has_active_sleep_timer()
     }
 
     pub(super) fn has_active_speed_fx(&self) -> bool {

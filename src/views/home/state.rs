@@ -7,6 +7,56 @@ impl HomeView {
         visual_lyrics::has_syllable_lyrics(self.current_lyrics.as_ref())
     }
 
+    pub(super) fn sleep_remaining_secs(&self) -> Option<u64> {
+        let deadline = self.sleep_timer_until?;
+        let now = Instant::now();
+        if now >= deadline {
+            Some(0)
+        } else {
+            Some(deadline.duration_since(now).as_secs() + 1)
+        }
+    }
+
+    pub(super) fn has_active_sleep_timer(&self) -> bool {
+        self.sleep_timer_until.is_some() || self.sleep_end_of_track
+    }
+
+    pub(super) fn set_sleep_timer_mins(&mut self, mins: u64, cx: &mut Context<Self>) {
+        self.sleep_end_of_track = false;
+        self.sleep_timer_until = Some(Instant::now() + Duration::from_secs(mins * 60));
+        self.sleep_last_displayed_sec = mins * 60;
+        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        self.show_toast(format!("Sleeper set for {mins} min"), false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn adjust_sleep_timer_mins(&mut self, delta_mins: i64, cx: &mut Context<Self>) {
+        let cur_secs = self.sleep_remaining_secs().unwrap_or(0) as i64;
+        let next_secs = (cur_secs + delta_mins * 60).clamp(60, 4 * 3600) as u64;
+        self.sleep_end_of_track = false;
+        self.sleep_timer_until = Some(Instant::now() + Duration::from_secs(next_secs));
+        self.sleep_last_displayed_sec = next_secs;
+        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        cx.notify();
+    }
+
+    pub(super) fn set_sleep_end_of_track(&mut self, cx: &mut Context<Self>) {
+        self.sleep_timer_until = None;
+        self.sleep_end_of_track = true;
+        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        self.show_toast("Sleeper: pausing after current track", false, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        self.sleep_timer_until = None;
+        self.sleep_end_of_track = false;
+        self.sleep_last_displayed_sec = 0;
+        self.audio.set_volume(if self.muted { 0.0 } else { self.volume });
+        self.show_toast("Sleeper turned off", false, cx);
+        cx.notify();
+    }
+
     pub(super) fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
         if crate::theme::is_dark_mode() == dark {
             return;
@@ -1219,7 +1269,15 @@ impl HomeView {
                             view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
                         }
                     }
-                    if view.repeat {
+                    if view.sleep_end_of_track {
+                        view.sleep_end_of_track = false;
+                        view.position_ms = 0;
+                        view.display_pos_ms = 0.0;
+                        view.is_playing = false;
+                        view.sync_system_media();
+                        view.broadcast_connect_state();
+                        view.show_toast("Sleep timer ended — playback paused", false, cx);
+                    } else if view.repeat {
                         if let Some(cur) = view.current_track.clone() {
                             view.play_track(cur, None, cx);
                         }
@@ -1231,6 +1289,40 @@ impl HomeView {
                     }
                     cx.notify();
                     return;
+                }
+
+                // Sleep Timer (Sleeper) gentle 5s volume fade-out & auto-pause
+                if let Some(deadline) = view.sleep_timer_until {
+                    let now_t = Instant::now();
+                    if now_t >= deadline {
+                        view.sleep_timer_until = None;
+                        view.sleep_last_displayed_sec = 0;
+                        if let Some(tid) = view.remote_target_id.clone() {
+                            view.send_connect_command(&tid, "pause", serde_json::json!({}));
+                            view.is_playing = false;
+                        } else if view.is_playing {
+                            view.audio.pause();
+                            view.is_playing = false;
+                            view.sync_system_media();
+                            view.broadcast_connect_state();
+                        }
+                        view.audio
+                            .set_volume(if view.muted { 0.0 } else { view.volume });
+                        view.show_toast("Sleep timer ended — playback paused", false, cx);
+                        cx.notify();
+                    } else {
+                        let rem = deadline.duration_since(now_t);
+                        let rem_f = rem.as_secs_f32();
+                        if rem_f <= 5.0 && view.is_playing && view.remote_target_id.is_none() {
+                            let base_vol = if view.muted { 0.0 } else { view.volume };
+                            view.audio.set_volume((base_vol * (rem_f / 5.0)).clamp(0.0, 1.0));
+                        }
+                        let rem_sec = rem.as_secs() + 1;
+                        if view.tray_open && rem_sec != view.sleep_last_displayed_sec {
+                            view.sleep_last_displayed_sec = rem_sec;
+                            cx.notify();
+                        }
+                    }
                 }
 
                 let mut needs_redraw = view.lyrics_open || view.visual_open;
@@ -1360,9 +1452,15 @@ impl HomeView {
 
         let token = self.token.clone();
         let q_ent = q.clone();
+        let q_songs = q.clone();
         let task = cx.background_executor().spawn(async move {
             let t_rich = std::thread::spawn(move || youtube::search_rich_entities(&q_ent));
-            let songs = api::search_tracks(&token, &q);
+            let t_ytm_songs = std::thread::spawn(move || youtube::search_ytm_songs_meta(&q_songs));
+            let mut songs = api::search_tracks(&token, &q);
+            let ytm_songs = t_ytm_songs.join().unwrap_or_default();
+            if let Ok(ref mut list) = songs {
+                youtube::enrich_tracks_from_ytm(list, &ytm_songs);
+            }
             let bundle = t_rich.join().unwrap_or_default();
             (songs, bundle)
         });
@@ -1388,7 +1486,17 @@ impl HomeView {
                 }
                 view.search_bundle = bundle;
                 match songs_res {
-                    Ok(tracks) => {
+                    Ok(mut tracks) => {
+                        for t in &mut tracks {
+                            if t.artists.len() > 1 {
+                                view.resolved_artists_cache
+                                    .insert(t.id.clone(), t.artists.clone());
+                            } else if let Some(cached) = view.resolved_artists_cache.get(&t.id) {
+                                if cached.len() > t.artists.len() {
+                                    t.artists = cached.clone();
+                                }
+                            }
+                        }
                         view.preload_track_covers(&tracks, cx);
                         view.search_results = tracks;
                     }
