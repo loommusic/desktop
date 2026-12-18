@@ -1142,6 +1142,7 @@ fn resolve_soundcloud_fallback(track: &ApiTrack) -> Option<(ResolvedAudio, Vec<u
             || joined.contains("mashup")
             || joined.contains("instrumental")
             || joined.contains("karaoke")
+            || (joined.contains(" x ") && !t_low.contains(" x "))
             || (joined.contains("cover") && !t_low.contains("cover"))
             || (joined.contains("live") && !t_low.contains("live"))
         {
@@ -1153,6 +1154,8 @@ fn resolve_soundcloud_fallback(track: &ApiTrack) -> Option<(ResolvedAudio, Vec<u
                 score += 80;
             } else if diff_sec <= 12 {
                 score += 40;
+            } else if diff_sec > 20 {
+                score -= 180;
             } else {
                 score -= diff_sec.min(100);
             }

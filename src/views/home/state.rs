@@ -1533,12 +1533,51 @@ impl HomeView {
         self.active_artist = None;
         cx.notify();
 
+        let token = self.token.clone();
         let task = cx.background_executor().spawn(async move {
-            if let Some(name) = browse_id.strip_prefix("name:") {
-                youtube::fetch_artist_by_name(name)
+            let mut detail = if let Some(name) = browse_id.strip_prefix("name:") {
+                youtube::fetch_artist_by_name(name)?
             } else {
-                youtube::fetch_artist_detail(&browse_id)
+                youtube::fetch_artist_detail(&browse_id)?
+            };
+            // Merge Loom catalog tracks (Deezer/iTunes) so Music-Premium-only songs hidden from YTM
+            // (e.g. Nekfeu "Elle pleut", PNL "La misère est si belle" / "Menace") still appear on the artist page!
+            if !detail.name.trim().is_empty() {
+                if let Ok(cat_tracks) = api::search_tracks(&token, &detail.name) {
+                    let artist_low = detail.name.to_lowercase();
+                    let norm = |s: &str| -> String {
+                        s.to_lowercase()
+                            .split('(')
+                            .next()
+                            .unwrap_or("")
+                            .split('[')
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect()
+                    };
+                    let mut seen_titles: std::collections::HashSet<String> = detail
+                        .top_songs
+                        .iter()
+                        .map(|(_, t)| norm(&t.title))
+                        .collect();
+                    for ct in cat_tracks {
+                        let matches_artist = ct.artists.iter().any(|a| {
+                            let al = a.to_lowercase();
+                            al == artist_low || al.contains(&artist_low) || artist_low.contains(&al)
+                        });
+                        if !matches_artist {
+                            continue;
+                        }
+                        let nt = norm(&ct.title);
+                        if !nt.is_empty() && seen_titles.insert(nt) {
+                            detail.top_songs.push((String::new(), ct));
+                        }
+                    }
+                }
             }
+            Ok::<_, String>(detail)
         });
 
         cx.spawn(async move |this, cx| {
@@ -1553,7 +1592,9 @@ impl HomeView {
                         let song_tracks: Vec<ApiTrack> =
                             detail.top_songs.iter().map(|(_, t)| t.clone()).collect();
                         for (vid, t) in &detail.top_songs {
-                            view.video_id_cache.insert(t.id.clone(), vid.clone());
+                            if !vid.is_empty() {
+                                view.video_id_cache.insert(t.id.clone(), vid.clone());
+                            }
                         }
                         view.preload_track_covers(&song_tracks, cx);
                         for al in detail.albums.iter().chain(detail.singles.iter()) {

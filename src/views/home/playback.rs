@@ -199,6 +199,23 @@ impl HomeView {
         self.play_track(first, Some(tracks), cx);
     }
 
+    pub(super) fn report_wrong_audio(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        let token = self.token.clone();
+        let title = track.title.clone();
+        self.show_toast(format!("Reporting \"{title}\"..."), false, cx);
+        let task = cx
+            .background_executor()
+            .spawn(async move { api::report_wrong_audio(&token, &track) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => view.show_toast("Reported wrong audio — thank you!", false, cx),
+                Err(e) => view.show_toast(e, true, cx),
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn sync_system_media(&mut self) {
         if let Some(bridge) = &mut self.media_bridge {
             if let Some(cur) = &self.current_track {
@@ -637,6 +654,18 @@ impl HomeView {
         let token_for_fallback = self.token.clone();
         let tid_for_fallback = track_id.clone();
         let task = cx.background_executor().spawn(async move {
+            // Tier 0: Check if the Loom backend has a manually uploaded MP3/M4A override for this track
+            if let Some(override_bytes) =
+                api::fetch_audio_override(&token_for_fallback, &track_for_yt)
+            {
+                return Ok::<_, String>((
+                    String::new(),
+                    track_for_yt.duration_ms,
+                    false,
+                    override_bytes,
+                    Vec::new(),
+                ));
+            }
             match youtube::resolve_track_audio_with_fallback(&track_for_yt, cached_vid, &quality) {
                 Ok((vid, resolved, bytes, resolved_artists)) => Ok::<_, String>((
                     vid,

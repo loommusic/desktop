@@ -1414,6 +1414,7 @@ impl HomeView {
         let t_queue = track.clone();
         let t_like = track.clone();
         let t_copy = track.clone();
+        let t_report = track.clone();
         let t_pl = track.clone();
         let rem_id = menu.removable_item_id;
         let show_pls = menu.show_playlists;
@@ -1702,6 +1703,14 @@ impl HomeView {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(label));
                                 this.close_context_menu(cx);
                                 this.show_toast("Copied track info to clipboard", false, cx);
+                            })),
+                    )
+                    // Report Wrong Audio
+                    .child(
+                        menu_row("ctx-report", "icons/music-notes.svg", "Report Wrong Audio", true)
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                this.close_context_menu(cx);
+                                this.report_wrong_audio(t_report.clone(), cx);
                             })),
                     )
                     // Remove from active playlist if applicable

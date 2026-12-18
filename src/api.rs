@@ -779,6 +779,70 @@ pub fn fetch_wrapped(token: &str, period: &str) -> Result<ApiWrapped, String> {
     Ok(parsed.wrapped)
 }
 
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Check if the Loom backend has a manually uploaded MP3/M4A override for this track.
+/// Returns `Some(audio_bytes)` on HTTP 200, or `None` on 404 / network failure.
+pub fn fetch_audio_override(token: &str, track: &ApiTrack) -> Option<Vec<u8>> {
+    let tid = encode_query_component(&track.id);
+    let title = encode_query_component(&track.title);
+    let artist = encode_query_component(track.artists.first().map(String::as_str).unwrap_or(""));
+    let url = format!("{DEFAULT_API_URL}/tracks/override?trackId={tid}&title={title}&artist={artist}");
+    let mut res = agent()
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .ok()?;
+    if !(200..300).contains(&res.status().as_u16()) {
+        return None;
+    }
+    let bytes = res
+        .body_mut()
+        .with_config()
+        .limit(55 * 1024 * 1024)
+        .read_to_vec()
+        .ok()?;
+    if bytes.len() < 4096 {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Report a track as playing the wrong audio to the Loom backend (triggers Discord webhook + upload link).
+pub fn report_wrong_audio(token: &str, track: &ApiTrack) -> Result<(), String> {
+    let tid = encode_query_component(&track.id);
+    let url = format!("{DEFAULT_API_URL}/tracks/{tid}/report");
+    let payload = serde_json::json!({
+        "title": track.title,
+        "artists": track.artists,
+        "album": track.album,
+        "durationMs": track.duration_ms,
+        "coverUrl": track.cover_url,
+        "reason": "Wrong audio playing",
+    });
+    let mut res = agent()
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&payload)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(extract_error(&text, "Failed to report track."));
+    }
+    Ok(())
+}
+
 pub fn record_history(token: &str, track: &ApiTrack, played_ms: u64) {
     let url = format!("{DEFAULT_API_URL}/me/history");
     let body = serde_json::json!({
