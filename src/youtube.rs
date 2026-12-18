@@ -391,7 +391,7 @@ fn collect_ytm_candidates(
                             target_artist,
                         );
                     if joined_lower.contains("remix") && !title_low.contains("remix") {
-                        score -= 60;
+                        score -= 140;
                     }
                     if (joined_lower.contains("live")
                         || joined_lower.contains("concert")
@@ -399,19 +399,26 @@ fn collect_ytm_candidates(
                         && !title_low.contains("live")
                         && !title_low.contains("concert")
                     {
-                        score -= 75;
+                        score -= 140;
                     }
                     if (joined_lower.contains("acoustic") && !title_low.contains("acoustic"))
                         || (joined_lower.contains("cover") && !title_low.contains("cover"))
+                        || (joined_lower.contains("instrumental")
+                            && !title_low.contains("instrumental"))
                         || joined_lower.contains("slowed")
                         || joined_lower.contains("sped up")
+                        || joined_lower.contains("speed up")
                         || joined_lower.contains("reverb")
                         || joined_lower.contains("karaoke")
-                        || joined_lower.contains("instrumental")
                         || joined_lower.contains("nightcore")
+                        || joined_lower.contains("pitched")
                         || joined_lower.contains("8d audio")
+                        || joined_lower.contains(" 8d")
+                        || joined_lower.contains("(8d")
+                        || joined_lower.contains("mashup")
+                        || joined_lower.contains("type beat")
                     {
-                        score -= 75;
+                        score -= 250;
                     }
                     if target_duration_ms > 0 && dur_ms > 0 {
                         let diff_sec = (target_duration_ms as i64 - dur_ms as i64).abs() / 1000;
@@ -556,21 +563,28 @@ fn collect_web_video_candidates(
                             && !t_low.contains("live")
                             && !t_low.contains("concert")
                         {
-                            score -= 90;
+                            score -= 160;
                         }
                         if joined.contains("remix") && !t_low.contains("remix") {
-                            score -= 65;
+                            score -= 160;
                         }
                         if joined.contains("slowed")
                             || joined.contains("sped up")
+                            || joined.contains("speed up")
                             || joined.contains("reverb")
                             || joined.contains("nightcore")
+                            || joined.contains("pitched")
+                            || joined.contains("8d audio")
+                            || joined.contains(" 8d")
+                            || joined.contains("(8d")
+                            || joined.contains("mashup")
+                            || joined.contains("type beat")
                             || (joined.contains("cover") && !t_low.contains("cover"))
                             || (joined.contains("acoustic") && !t_low.contains("acoustic"))
                             || joined.contains("karaoke")
-                            || joined.contains("instrumental")
+                            || (joined.contains("instrumental") && !t_low.contains("instrumental"))
                         {
-                            score -= 75;
+                            score -= 250;
                         }
                         if target_duration_ms > 0 && dur_ms > 0 {
                             let diff_sec =
@@ -619,14 +633,15 @@ fn collect_web_video_candidates(
     }
 }
 
-/// Find ordered fallback YouTube videoIds for a track along with full artist list
-/// (including featuring artists) from YouTube Music's official song metadata.
-fn find_youtube_video_candidates_with_meta(
+/// Return (ytm_studio_vids, web_fallback_vids, resolved_artists) strictly separated
+/// so playback tries: 1. YTM official studio Songs -> 2. SoundCloud 160k AAC -> 3. YouTube Web ONLY as last resort.
+fn find_youtube_video_candidates_tiered(
     track: &ApiTrack,
-) -> Result<(Vec<String>, Vec<String>), String> {
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let artist = track.artists.first().map(String::as_str).unwrap_or("");
     let query = format!("{} {}", track.title, artist).trim().to_string();
-    let mut pooled: Vec<CandidateVideo> = Vec::new();
+    let mut ytm_vids: Vec<String> = Vec::new();
+    let mut web_vids: Vec<String> = Vec::new();
     let mut resolved_artists: Vec<String> = Vec::new();
 
     // 1. YouTube Music WEB_REMIX search filtered to official Songs
@@ -665,18 +680,22 @@ fn find_youtube_video_candidates_with_meta(
                     );
                     ytm_cands.sort_by(|a, b| b.score.cmp(&a.score));
                     if let Some(best) = ytm_cands.first() {
-                        // Only trust YTM artist metadata when the candidate actually matched title & artist!
                         if best.score >= 180 && !best.artists.is_empty() {
                             resolved_artists = best.artists.clone();
                         }
                     }
-                    pooled.extend(ytm_cands.into_iter().take(4));
+                    // Only keep YTM studio candidates that genuinely matched title & artist (score >= 180)
+                    for c in ytm_cands.into_iter().filter(|c| c.score >= 180).take(3) {
+                        if !ytm_vids.contains(&c.video_id) {
+                            ytm_vids.push(c.video_id);
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 2. Standard YouTube WEB search (rescues both LOGIN_REQUIRED Topic uploads and tracks missing from YTM Songs like PNL / Nekfeu!)
+    // 2. Standard YouTube WEB candidates (kept strictly separate as Tier 3 fallback after SoundCloud)
     let yt_payload = serde_json::json!({
         "context": {
             "client": {
@@ -708,34 +727,32 @@ fn find_youtube_video_candidates_with_meta(
                     &mut web_cands,
                 );
                 web_cands.sort_by(|a, b| b.score.cmp(&a.score));
-                pooled.extend(web_cands.into_iter().take(5));
+                for c in web_cands.into_iter().take(4) {
+                    if !ytm_vids.contains(&c.video_id) && !web_vids.contains(&c.video_id) {
+                        web_vids.push(c.video_id);
+                    }
+                }
             }
         }
     }
 
-    // Rank YTM + Web candidates together by unified score so mismatched YTM tracks never beat exact Web matches
-    pooled.sort_by(|a, b| b.score.cmp(&a.score));
-    let mut results: Vec<String> = Vec::new();
-    for c in pooled {
-        if !results.contains(&c.video_id) {
-            results.push(c.video_id);
-            if results.len() >= 5 {
-                break;
-            }
-        }
-    }
-
-    if results.is_empty() {
-        Err("No YouTube Music match found for this track.".into())
-    } else {
-        Ok((results, resolved_artists))
-    }
+    (ytm_vids, web_vids, resolved_artists)
 }
 
 /// Find ordered fallback YouTube videoIds for a track (primary YTM official song + alternate
-/// standard YouTube official audio/video candidates in case the Topic track is LOGIN_REQUIRED!).
+/// standard YouTube official audio/video candidates).
 pub fn find_youtube_video_candidates(track: &ApiTrack) -> Result<Vec<String>, String> {
-    find_youtube_video_candidates_with_meta(track).map(|(ids, _)| ids)
+    let (mut ytm_vids, web_vids, _) = find_youtube_video_candidates_tiered(track);
+    for v in web_vids {
+        if !ytm_vids.contains(&v) {
+            ytm_vids.push(v);
+        }
+    }
+    if ytm_vids.is_empty() {
+        Err("No YouTube Music match found for this track.".into())
+    } else {
+        Ok(ytm_vids)
+    }
 }
 
 /// Split combined artist strings ("A & B") and extract "(feat. C)" / "(ft. C)" artists from track title.
@@ -894,9 +911,307 @@ pub fn find_youtube_video_id(track: &ApiTrack) -> Result<String, String> {
         .ok_or_else(|| "No YouTube Music match found for this track.".into())
 }
 
+fn soundcloud_client_id() -> Option<String> {
+    static SC_CID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let lock = SC_CID.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some(cid) = g.as_ref() {
+            return Some(cid.clone());
+        }
+    }
+    let html = http_agent(10)
+        .get("https://soundcloud.com")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut rest = html.as_str();
+    while let Some(pos) = rest.find("https://a-v2.sndcdn.com/assets/") {
+        let tail = &rest[pos..];
+        if let Some(end) = tail.find('"') {
+            let url = &tail[..end];
+            if url.ends_with(".js") {
+                scripts.push(url);
+            }
+            rest = &tail[end..];
+        } else {
+            break;
+        }
+    }
+    for script_url in scripts.into_iter().rev().take(5) {
+        let Ok(mut res) = http_agent(10)
+            .get(script_url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .call()
+        else {
+            continue;
+        };
+        let Ok(js) = res.body_mut().read_to_string() else {
+            continue;
+        };
+        if let Some(idx) = js.find("client_id:\"") {
+            let after = &js[idx + "client_id:\"".len()..];
+            if let Some(end) = after.find('"') {
+                let cid = &after[..end];
+                if (20..=40).contains(&cid.len())
+                    && cid.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    if let Ok(mut g) = lock.lock() {
+                        *g = Some(cid.to_string());
+                    }
+                    return Some(cid.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Resolve an official / clean full-length studio track from SoundCloud (160 kbps AAC-LC fMP4 HLS)
+/// when YouTube Music hides a track behind Music Premium (e.g. PNL - Deux Frères).
+fn resolve_soundcloud_fallback(track: &ApiTrack) -> Option<(ResolvedAudio, Vec<u8>)> {
+    let cid = soundcloud_client_id()?;
+    let artist = track.artists.first().map(String::as_str).unwrap_or("");
+    let query = format!("{} {}", track.title, artist).trim().to_string();
+    let encoded_q = percent_encode_component(&query);
+    let search_url = format!(
+        "https://api-v2.soundcloud.com/search/tracks?q={encoded_q}&client_id={cid}&limit=8"
+    );
+    let body = http_agent(10)
+        .get(&search_url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let collection = json.get("collection")?.as_array()?;
+
+    let t_low = fold_diacritics_ascii(&track.title);
+    let mut best: Option<(i64, u64, String, &serde_json::Value)> = None;
+
+    for item in collection {
+        let policy = item.get("policy").and_then(|v| v.as_str()).unwrap_or("");
+        if policy.eq_ignore_ascii_case("SNIP") {
+            continue;
+        }
+        let dur_ms = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
+        let full_dur_ms = item
+            .get("full_duration")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(dur_ms);
+        if dur_ms < 45_000 || full_dur_ms > dur_ms + 15_000 {
+            continue;
+        }
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let user = item
+            .pointer("/user/username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let all_text = format!("{title} {user}");
+        let joined = fold_diacritics_ascii(&all_text);
+
+        let mut score = 80i64 + score_title_and_artist(title, &all_text, &track.title, artist);
+        if fold_diacritics_ascii(user).trim() == fold_diacritics_ascii(artist).trim() {
+            score += 45;
+        }
+        if joined.contains("remix") && !t_low.contains("remix") {
+            score -= 250;
+        }
+        if joined.contains("slowed")
+            || joined.contains("sped up")
+            || joined.contains("speed up")
+            || joined.contains("reverb")
+            || joined.contains("nightcore")
+            || joined.contains("pitched")
+            || joined.contains("8d")
+            || joined.contains("mashup")
+            || joined.contains("instrumental")
+            || joined.contains("karaoke")
+            || (joined.contains("cover") && !t_low.contains("cover"))
+            || (joined.contains("live") && !t_low.contains("live"))
+        {
+            score -= 250;
+        }
+        if track.duration_ms > 0 && dur_ms > 0 {
+            let diff_sec = (track.duration_ms as i64 - dur_ms as i64).abs() / 1000;
+            if diff_sec <= 5 {
+                score += 80;
+            } else if diff_sec <= 12 {
+                score += 40;
+            } else {
+                score -= diff_sec.min(100);
+            }
+        }
+        if score >= 210 {
+            let auth = item
+                .get("track_authorization")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                best = Some((score, dur_ms, auth, item));
+            }
+        }
+    }
+
+    let (_, dur_ms, auth, item) = best?;
+    let transcodings = item.pointer("/media/transcodings")?.as_array()?;
+    let encoded_auth = percent_encode_component(&auth);
+
+    // Prefer 160kbps AAC-LC fMP4 HLS (audio/mp4; codecs="mp4a.40.2") or progressive MP3
+    let mut ordered: Vec<&serde_json::Value> = transcodings
+        .iter()
+        .filter(|t| !t.get("snipped").and_then(|v| v.as_bool()).unwrap_or(false))
+        .collect();
+    ordered.sort_by_key(|t| {
+        let mime = t.pointer("/format/mime_type").and_then(|v| v.as_str()).unwrap_or("");
+        let preset = t.get("preset").and_then(|v| v.as_str()).unwrap_or("");
+        let proto = t.pointer("/format/protocol").and_then(|v| v.as_str()).unwrap_or("");
+        if proto == "progressive" {
+            0
+        } else if mime.contains("mp4a.40.2") && preset.contains("160") {
+            1
+        } else if mime.contains("mp4a.40.2") {
+            2
+        } else {
+            3
+        }
+    });
+
+    for t in ordered {
+        let Some(base_url) = t.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let proto = t
+            .pointer("/format/protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let req_url = format!("{base_url}{sep}client_id={cid}&track_authorization={encoded_auth}");
+        let Ok(mut res) = http_agent(10)
+            .get(&req_url)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .call()
+        else {
+            continue;
+        };
+        if !(200..300).contains(&res.status().as_u16()) {
+            continue;
+        }
+        let Ok(txt) = res.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            continue;
+        };
+        let Some(stream_url) = j.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+
+        if proto == "progressive" {
+            if let Ok(bytes) = download_direct_url(stream_url, None) {
+                if bytes.len() > 100_000 {
+                    return Some((
+                        ResolvedAudio {
+                            video_id: String::new(),
+                            url: stream_url.to_string(),
+                            user_agent: "Mozilla/5.0".to_string(),
+                            duration_ms: dur_ms,
+                            content_length: Some(bytes.len() as u64),
+                            client_used: "SOUNDCLOUD",
+                            is_partial_preview: false,
+                        },
+                        bytes,
+                    ));
+                }
+            }
+        } else if proto == "hls" {
+            let Ok(mut m3u8_res) = http_agent(10)
+                .get(stream_url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .call()
+            else {
+                continue;
+            };
+            let Ok(m3u8) = m3u8_res.body_mut().read_to_string() else {
+                continue;
+            };
+            let mut seg_urls: Vec<String> = Vec::new();
+            for line in m3u8.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("#EXT-X-MAP:URI=\"") {
+                    if let Some(end) = rest.find('"') {
+                        seg_urls.push(rest[..end].to_string());
+                    }
+                } else if !l.is_empty() && !l.starts_with('#') {
+                    seg_urls.push(l.to_string());
+                }
+            }
+            if seg_urls.is_empty() || seg_urls.len() > 200 {
+                continue;
+            }
+            let agent = http_agent(15);
+            let mut out: Vec<u8> = Vec::with_capacity(seg_urls.len() * 140_000);
+            let mut ok = true;
+            for seg in &seg_urls {
+                match agent
+                    .get(seg)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                    .call()
+                {
+                    Ok(mut r) if (200..300).contains(&r.status().as_u16()) => {
+                        if let Ok(chunk) = r.body_mut().with_config().limit(16 * 1024 * 1024).read_to_vec() {
+                            out.extend_from_slice(&chunk);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && out.len() > 100_000 {
+                return Some((
+                    ResolvedAudio {
+                        video_id: String::new(),
+                        url: stream_url.to_string(),
+                        user_agent: "Mozilla/5.0".to_string(),
+                        duration_ms: dur_ms,
+                        content_length: Some(out.len() as u64),
+                        client_used: "SOUNDCLOUD_AAC160",
+                        is_partial_preview: false,
+                    },
+                    out,
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Resolve and download playable audio trying the cached videoId first, then automatically
-/// falling back to alternate official videoIds if a Topic upload returns LOGIN_REQUIRED,
-/// a truncated/partial preview, or a suspiciously short clip!
+/// falling back to SoundCloud (160k AAC-LC) for YTM Music-Premium-only tracks, and alternate
+/// YouTube Web candidates!
 pub fn resolve_track_audio_with_fallback(
     track: &ApiTrack,
     cached_vid: Option<String>,
@@ -955,18 +1270,35 @@ pub fn resolve_track_audio_with_fallback(
         }
     }
 
-    if let Ok((candidates, ytm_artists)) = find_youtube_video_candidates_with_meta(track) {
-        if !ytm_artists.is_empty() {
-            resolved_artists = ytm_artists;
+    let (ytm_vids, web_vids, ytm_artists) = find_youtube_video_candidates_tiered(track);
+    if !ytm_artists.is_empty() {
+        resolved_artists = ytm_artists;
+    }
+
+    // Tier 1: Official YouTube Music studio songs ONLY
+    for vid in ytm_vids {
+        if tried.contains(&vid) {
+            continue;
         }
-        for vid in candidates {
-            if tried.contains(&vid) {
-                continue;
-            }
-            tried.push(vid.clone());
-            if let Some((v, r, b)) = consider_candidate(vid, &mut best_partial, &mut last_err) {
-                return Ok((v, r, b, resolved_artists));
-            }
+        tried.push(vid.clone());
+        if let Some((v, r, b)) = consider_candidate(vid, &mut best_partial, &mut last_err) {
+            return Ok((v, r, b, resolved_artists));
+        }
+    }
+
+    // Tier 2: SoundCloud official / clean 160 kbps AAC-LC studio track
+    if let Some((sc_resolved, sc_bytes)) = resolve_soundcloud_fallback(track) {
+        return Ok((String::new(), sc_resolved, sc_bytes, resolved_artists));
+    }
+
+    // Tier 3: YouTube Web ONLY if neither YouTube Music nor SoundCloud succeeded
+    for vid in web_vids {
+        if tried.contains(&vid) {
+            continue;
+        }
+        tried.push(vid.clone());
+        if let Some((v, r, b)) = consider_candidate(vid, &mut best_partial, &mut last_err) {
+            return Ok((v, r, b, resolved_artists));
         }
     }
 
