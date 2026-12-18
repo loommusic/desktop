@@ -254,6 +254,104 @@ fn parse_duration_text(s: &str) -> Option<u64> {
     }
 }
 
+fn fold_diacritics_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => out.push('a'),
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => out.push('i'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('u'),
+            'ç' | 'Ç' => out.push('c'),
+            'ñ' | 'Ñ' => out.push('n'),
+            'ý' | 'ÿ' | 'Ý' => out.push('y'),
+            'œ' | 'Œ' => out.push_str("oe"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_for_scoring(s: &str) -> String {
+    let folded = fold_diacritics_ascii(s);
+    let base = folded
+        .split('(')
+        .next()
+        .unwrap_or(&folded)
+        .split('[')
+        .next()
+        .unwrap_or(&folded);
+    base.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn score_title_and_artist(
+    cand_title: &str,
+    cand_all_text: &str,
+    target_title: &str,
+    target_artist: &str,
+) -> i64 {
+    let t_norm = normalize_for_scoring(target_title);
+    let a_norm = normalize_for_scoring(target_artist);
+    let ct_norm = normalize_for_scoring(cand_title);
+    let all_norm = fold_diacritics_ascii(cand_all_text)
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut score = 0i64;
+
+    if !t_norm.is_empty() {
+        if ct_norm == t_norm {
+            score += 140;
+        } else if ct_norm.contains(&t_norm) || all_norm.contains(&t_norm) {
+            score += 105;
+        } else {
+            let t_words: Vec<&str> = t_norm.split_whitespace().filter(|w| w.len() >= 2).collect();
+            if !t_words.is_empty() {
+                let matched = t_words.iter().filter(|w| all_norm.contains(*w)).count();
+                if matched * 4 >= t_words.len() * 3 {
+                    score += 70;
+                } else {
+                    // Candidate title does not match target track -> strongly penalize!
+                    score -= 220;
+                }
+            } else {
+                score -= 220;
+            }
+        }
+    }
+
+    if !a_norm.is_empty() {
+        if all_norm.contains(&a_norm) {
+            score += 90;
+        } else {
+            let a_words: Vec<&str> = a_norm.split_whitespace().filter(|w| w.len() >= 2).collect();
+            let matched = a_words.iter().filter(|w| all_norm.contains(*w)).count();
+            if !a_words.is_empty() && matched * 2 >= a_words.len() {
+                score += 45;
+            } else {
+                score -= 150;
+            }
+        }
+    }
+
+    score
+}
+
 /// Recursively collect musicResponsiveListItemRenderer entries from YouTube Music WEB_REMIX search
 fn collect_ytm_candidates(
     val: &serde_json::Value,
@@ -274,43 +372,61 @@ fn collect_ytm_candidates(
                             dur_ms = d;
                         }
                     }
-                    let joined_lower = texts.join(" ").to_lowercase();
-                    let title_low = target_title.to_lowercase();
-                    let artist_low = target_artist.to_lowercase();
-                    let mut score = 100i64;
-                    if !title_low.is_empty() && joined_lower.contains(&title_low) {
-                        score += 45;
-                    }
-                    if !artist_low.is_empty() && joined_lower.contains(&artist_low) {
-                        score += 45;
-                    }
+                    let cols = renderer.get("flexColumns").and_then(|v| v.as_array());
+                    let cand_title = cols
+                        .and_then(|c| c.first())
+                        .and_then(|c0| {
+                            c0.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                        })
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let joined_lower = fold_diacritics_ascii(&texts.join(" "));
+                    let title_low = fold_diacritics_ascii(target_title);
+                    // +145 base (100 + 45 official YTM studio bonus)
+                    let mut score = 145i64
+                        + score_title_and_artist(
+                            cand_title,
+                            &texts.join(" "),
+                            target_title,
+                            target_artist,
+                        );
                     if joined_lower.contains("remix") && !title_low.contains("remix") {
-                        score -= 35;
+                        score -= 60;
                     }
-                    if joined_lower.contains("live") && !title_low.contains("live") {
-                        score -= 30;
+                    if (joined_lower.contains("live")
+                        || joined_lower.contains("concert")
+                        || joined_lower.contains("session"))
+                        && !title_low.contains("live")
+                        && !title_low.contains("concert")
+                    {
+                        score -= 75;
                     }
-                    if joined_lower.contains("slowed")
+                    if (joined_lower.contains("acoustic") && !title_low.contains("acoustic"))
+                        || (joined_lower.contains("cover") && !title_low.contains("cover"))
+                        || joined_lower.contains("slowed")
                         || joined_lower.contains("sped up")
                         || joined_lower.contains("reverb")
+                        || joined_lower.contains("karaoke")
+                        || joined_lower.contains("instrumental")
+                        || joined_lower.contains("nightcore")
                         || joined_lower.contains("8d audio")
                     {
-                        score -= 55;
+                        score -= 75;
                     }
                     if target_duration_ms > 0 && dur_ms > 0 {
                         let diff_sec = (target_duration_ms as i64 - dur_ms as i64).abs() / 1000;
                         if diff_sec <= 3 {
-                            score += 60;
+                            score += 80;
                         } else if diff_sec <= 8 {
-                            score += 30;
+                            score += 50;
+                        } else if diff_sec <= 15 {
+                            score += 20;
                         } else {
-                            score -= diff_sec.min(80);
+                            score -= diff_sec.min(90);
                         }
                     }
-                    let artists = renderer
-                        .get("flexColumns")
-                        .and_then(|v| v.as_array())
-                        .and_then(|cols| cols.get(1))
+                    let artists = cols
+                        .and_then(|c| c.get(1))
                         .and_then(|c1| {
                             c1.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
                         })
@@ -411,40 +527,60 @@ fn collect_web_video_candidates(
                             .and_then(parse_duration_text)
                             .unwrap_or(0);
 
-                        let joined = format!("{title} {owner}").to_lowercase();
-                        let t_low = target_title.to_lowercase();
-                        let a_low = target_artist.to_lowercase();
-                        let mut score = 80i64;
-                        if !t_low.is_empty() && joined.contains(&t_low) {
-                            score += 50;
+                        let joined = fold_diacritics_ascii(&format!("{title} {owner}"));
+                        let t_low = fold_diacritics_ascii(target_title);
+                        let mut score = 80i64
+                            + score_title_and_artist(
+                                title,
+                                &format!("{title} {owner}"),
+                                target_title,
+                                target_artist,
+                            );
+                        if owner.to_lowercase().contains("topic")
+                            || joined.contains("official audio")
+                            || joined.contains("audio officiel")
+                        {
+                            score += 35;
+                        } else if joined.contains("official") || joined.contains("officiel") {
+                            score += 12;
                         }
-                        if !a_low.is_empty() && joined.contains(&a_low) {
-                            score += 50;
+                        if joined.contains("non-officiel") || joined.contains("non officiel") {
+                            score -= 25;
                         }
-                        if joined.contains("official") {
-                            score += 20;
-                        }
-                        if joined.contains("live") && !t_low.contains("live") {
-                            score -= 40;
+                        if (joined.contains("live")
+                            || joined.contains("concert")
+                            || joined.contains("festival")
+                            || joined.contains("zenith")
+                            || joined.contains("accorhotels")
+                            || joined.contains("bercy"))
+                            && !t_low.contains("live")
+                            && !t_low.contains("concert")
+                        {
+                            score -= 90;
                         }
                         if joined.contains("remix") && !t_low.contains("remix") {
-                            score -= 40;
+                            score -= 65;
                         }
                         if joined.contains("slowed")
                             || joined.contains("sped up")
-                            || joined.contains("cover")
+                            || joined.contains("reverb")
+                            || joined.contains("nightcore")
+                            || (joined.contains("cover") && !t_low.contains("cover"))
+                            || (joined.contains("acoustic") && !t_low.contains("acoustic"))
                             || joined.contains("karaoke")
                             || joined.contains("instrumental")
                         {
-                            score -= 60;
+                            score -= 75;
                         }
                         if target_duration_ms > 0 && dur_ms > 0 {
                             let diff_sec =
                                 (target_duration_ms as i64 - dur_ms as i64).abs() / 1000;
-                            if diff_sec <= 5 {
-                                score += 60;
-                            } else if diff_sec <= 12 {
-                                score += 30;
+                            if diff_sec <= 3 {
+                                score += 80;
+                            } else if diff_sec <= 8 {
+                                score += 50;
+                            } else if diff_sec <= 15 {
+                                score += 20;
                             } else {
                                 score -= diff_sec.min(90);
                             }
@@ -490,10 +626,10 @@ fn find_youtube_video_candidates_with_meta(
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let artist = track.artists.first().map(String::as_str).unwrap_or("");
     let query = format!("{} {}", track.title, artist).trim().to_string();
-    let mut results: Vec<String> = Vec::new();
+    let mut pooled: Vec<CandidateVideo> = Vec::new();
     let mut resolved_artists: Vec<String> = Vec::new();
 
-    // 1. Primary: YouTube Music WEB_REMIX search filtered to official Songs
+    // 1. YouTube Music WEB_REMIX search filtered to official Songs
     let ytm_payload = serde_json::json!({
         "context": {
             "client": {
@@ -519,27 +655,28 @@ fn find_youtube_video_candidates_with_meta(
         if (200..300).contains(&res.status().as_u16()) {
             if let Ok(text) = res.body_mut().read_to_string() {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let mut candidates = Vec::new();
+                    let mut ytm_cands = Vec::new();
                     collect_ytm_candidates(
                         &json,
                         &track.title,
                         artist,
                         track.duration_ms,
-                        &mut candidates,
+                        &mut ytm_cands,
                     );
-                    candidates.sort_by(|a, b| b.score.cmp(&a.score));
-                    if let Some(best) = candidates.first() {
-                        results.push(best.video_id.clone());
-                        if !best.artists.is_empty() {
+                    ytm_cands.sort_by(|a, b| b.score.cmp(&a.score));
+                    if let Some(best) = ytm_cands.first() {
+                        // Only trust YTM artist metadata when the candidate actually matched title & artist!
+                        if best.score >= 180 && !best.artists.is_empty() {
                             resolved_artists = best.artists.clone();
                         }
                     }
+                    pooled.extend(ytm_cands.into_iter().take(4));
                 }
             }
         }
     }
 
-    // 2. Alternate official candidates from standard YouTube WEB search (rescues LOGIN_REQUIRED Topic uploads like M83 Midnight City!)
+    // 2. Standard YouTube WEB search (rescues both LOGIN_REQUIRED Topic uploads and tracks missing from YTM Songs like PNL / Nekfeu!)
     let yt_payload = serde_json::json!({
         "context": {
             "client": {
@@ -549,7 +686,7 @@ fn find_youtube_video_candidates_with_meta(
                 "gl": "US"
             }
         },
-        "query": format!("{query} official")
+        "query": query
     });
 
     if let Ok(mut res) = http_agent(10)
@@ -571,11 +708,19 @@ fn find_youtube_video_candidates_with_meta(
                     &mut web_cands,
                 );
                 web_cands.sort_by(|a, b| b.score.cmp(&a.score));
-                for c in web_cands.into_iter().take(3) {
-                    if !results.contains(&c.video_id) {
-                        results.push(c.video_id);
-                    }
-                }
+                pooled.extend(web_cands.into_iter().take(5));
+            }
+        }
+    }
+
+    // Rank YTM + Web candidates together by unified score so mismatched YTM tracks never beat exact Web matches
+    pooled.sort_by(|a, b| b.score.cmp(&a.score));
+    let mut results: Vec<String> = Vec::new();
+    for c in pooled {
+        if !results.contains(&c.video_id) {
+            results.push(c.video_id);
+            if results.len() >= 5 {
+                break;
             }
         }
     }
