@@ -982,6 +982,104 @@ fn percent_encode_component(input: &str) -> String {
     out
 }
 
+/// Combine fMP4 HLS init (`ftyp` + `moov`) and media segments (`styp` + `sidx` + `moof` + `mdat`)
+/// into a single spec-compliant fMP4 with ONE unified `sidx` covering all segments so players
+/// immediately know the exact full duration and can seek accurately to any timestamp!
+fn assemble_fmp4_with_unified_sidx(init_bytes: &[u8], segments: &[Vec<u8>]) -> Vec<u8> {
+    let mut ref_id: u32 = 1;
+    let mut timescale: u32 = 44_100;
+    let mut earliest_pts: u32 = 0;
+    let mut got_header = false;
+
+    let mut frags: Vec<(Vec<u8>, u32)> = Vec::with_capacity(segments.len());
+
+    for seg in segments {
+        let mut i = 0usize;
+        let mut seg_dur: u32 = 0;
+        let mut frag = Vec::with_capacity(seg.len());
+        while i + 8 <= seg.len() {
+            let sz = u32::from_be_bytes([seg[i], seg[i + 1], seg[i + 2], seg[i + 3]]) as usize;
+            let typ = &seg[i + 4..i + 8];
+            if sz < 8 || i + sz > seg.len() {
+                break;
+            }
+            if typ == b"sidx" && sz >= 44 {
+                let ver = seg[i + 8];
+                if !got_header {
+                    ref_id = u32::from_be_bytes([seg[i + 12], seg[i + 13], seg[i + 14], seg[i + 15]]);
+                    timescale = u32::from_be_bytes([seg[i + 16], seg[i + 17], seg[i + 18], seg[i + 19]]);
+                    if ver == 0 {
+                        earliest_pts = u32::from_be_bytes([seg[i + 20], seg[i + 21], seg[i + 22], seg[i + 23]]);
+                    } else if sz >= 48 {
+                        earliest_pts = u32::from_be_bytes([seg[i + 24], seg[i + 25], seg[i + 26], seg[i + 27]]);
+                    }
+                    got_header = true;
+                }
+                let entry_off = if ver == 0 { i + 32 } else { i + 40 };
+                let count_off = if ver == 0 { i + 30 } else { i + 38 };
+                let count = u16::from_be_bytes([seg[count_off], seg[count_off + 1]]) as usize;
+                for r in 0..count {
+                    let eo = entry_off + r * 12;
+                    if eo + 12 <= i + sz {
+                        seg_dur = seg_dur.saturating_add(u32::from_be_bytes([
+                            seg[eo + 4],
+                            seg[eo + 5],
+                            seg[eo + 6],
+                            seg[eo + 7],
+                        ]));
+                    }
+                }
+            } else if typ != b"styp" {
+                frag.extend_from_slice(&seg[i..i + sz]);
+            }
+            i += sz;
+        }
+        if !frag.is_empty() {
+            frags.push((frag, seg_dur));
+        }
+    }
+
+    if !got_header || frags.is_empty() || frags.len() > u16::MAX as usize {
+        let mut flat = Vec::with_capacity(
+            init_bytes.len() + segments.iter().map(|s| s.len()).sum::<usize>(),
+        );
+        flat.extend_from_slice(init_bytes);
+        for s in segments {
+            flat.extend_from_slice(s);
+        }
+        return flat;
+    }
+
+    let sidx_size = (32 + frags.len() * 12) as u32;
+    let total_cap = init_bytes.len()
+        + sidx_size as usize
+        + frags.iter().map(|(f, _)| f.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_cap);
+    out.extend_from_slice(init_bytes);
+
+    // Unified version-0 sidx box covering all fragments
+    out.extend_from_slice(&sidx_size.to_be_bytes());
+    out.extend_from_slice(b"sidx");
+    out.extend_from_slice(&0u32.to_be_bytes()); // version=0, flags=0
+    out.extend_from_slice(&ref_id.to_be_bytes());
+    out.extend_from_slice(&timescale.to_be_bytes());
+    out.extend_from_slice(&earliest_pts.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes()); // first_offset=0 (fragments start right after sidx)
+    out.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    out.extend_from_slice(&(frags.len() as u16).to_be_bytes());
+
+    for (frag, dur) in &frags {
+        let ref_size = (frag.len() as u32) & 0x7FFF_FFFF;
+        out.extend_from_slice(&ref_size.to_be_bytes());
+        out.extend_from_slice(&dur.to_be_bytes());
+        out.extend_from_slice(&0x9000_0000u32.to_be_bytes()); // starts_with_SAP=1, SAP_type=1
+    }
+    for (frag, _) in frags {
+        out.extend_from_slice(&frag);
+    }
+    out
+}
+
 /// Resolve an official / clean full-length studio track from SoundCloud (160 kbps AAC-LC fMP4 HLS)
 /// when YouTube Music hides a track behind Music Premium (e.g. PNL - Deux Frères).
 fn resolve_soundcloud_fallback(track: &ApiTrack) -> Option<(ResolvedAudio, Vec<u8>)> {
@@ -1153,44 +1251,67 @@ fn resolve_soundcloud_fallback(track: &ApiTrack) -> Option<(ResolvedAudio, Vec<u
             let Ok(m3u8) = m3u8_res.body_mut().read_to_string() else {
                 continue;
             };
-            let mut seg_urls: Vec<String> = Vec::new();
+            let mut init_url: Option<String> = None;
+            let mut media_urls: Vec<String> = Vec::new();
             for line in m3u8.lines() {
                 let l = line.trim();
                 if let Some(rest) = l.strip_prefix("#EXT-X-MAP:URI=\"") {
                     if let Some(end) = rest.find('"') {
-                        seg_urls.push(rest[..end].to_string());
+                        init_url = Some(rest[..end].to_string());
                     }
                 } else if !l.is_empty() && !l.starts_with('#') {
-                    seg_urls.push(l.to_string());
+                    media_urls.push(l.to_string());
                 }
             }
-            if seg_urls.is_empty() || seg_urls.len() > 200 {
+            if media_urls.is_empty() || media_urls.len() > 200 {
                 continue;
             }
             let agent = http_agent(15);
-            let mut out: Vec<u8> = Vec::with_capacity(seg_urls.len() * 140_000);
-            let mut ok = true;
-            for seg in &seg_urls {
-                match agent
-                    .get(seg)
+            let fetch_seg = |u: &str| -> Option<Vec<u8>> {
+                let mut r = agent
+                    .get(u)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                     .call()
-                {
-                    Ok(mut r) if (200..300).contains(&r.status().as_u16()) => {
-                        if let Ok(chunk) = r.body_mut().with_config().limit(16 * 1024 * 1024).read_to_vec() {
-                            out.extend_from_slice(&chunk);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
+                    .ok()?;
+                if !(200..300).contains(&r.status().as_u16()) {
+                    return None;
+                }
+                r.body_mut().with_config().limit(16 * 1024 * 1024).read_to_vec().ok()
+            };
+
+            let init_bytes = match init_url.as_deref() {
+                Some(u) => match fetch_seg(u) {
+                    Some(b) => b,
+                    None => continue,
+                },
+                None => Vec::new(),
+            };
+
+            let mut seg_chunks: Vec<Vec<u8>> = Vec::with_capacity(media_urls.len());
+            let mut ok = true;
+            for seg in &media_urls {
+                if let Some(b) = fetch_seg(seg) {
+                    seg_chunks.push(b);
+                } else {
+                    ok = false;
+                    break;
                 }
             }
-            if ok && out.len() > 100_000 {
+            if !ok {
+                continue;
+            }
+
+            let out = if !init_bytes.is_empty() {
+                assemble_fmp4_with_unified_sidx(&init_bytes, &seg_chunks)
+            } else {
+                let mut flat = Vec::with_capacity(seg_chunks.iter().map(|c| c.len()).sum());
+                for c in seg_chunks {
+                    flat.extend_from_slice(&c);
+                }
+                flat
+            };
+
+            if out.len() > 100_000 {
                 return Some((
                     ResolvedAudio {
                         video_id: String::new(),
