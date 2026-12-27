@@ -200,9 +200,7 @@ fn run_ws_loop(
     while !stop.load(Ordering::Relaxed) {
         if let Ok(mut ws) = connect_wss(&tls_cfg, "api.nordicproject.tech", 443, &format!("/api/v1/connect/ws?token={token}")) {
             backoff_secs = 2;
-            let _ = in_tx.send(ConnectEvent::Connected);
 
-            // Register this Desktop device immediately
             let reg = serde_json::json!({
                 "type": "register",
                 "deviceId": device_id,
@@ -215,6 +213,8 @@ fn run_ws_loop(
                 continue;
             }
 
+            let mut registered = false;
+            let mut last_reg_attempt = Instant::now();
             let mut last_ping = Instant::now();
             loop {
                 if stop.load(Ordering::Relaxed) {
@@ -222,7 +222,13 @@ fn run_ws_loop(
                     return;
                 }
 
-                // Flush all outgoing JSON messages
+                if !registered && last_reg_attempt.elapsed() >= Duration::from_millis(600) {
+                    last_reg_attempt = Instant::now();
+                    if write_ws_frame(&mut ws, 0x1, reg.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+
                 let mut send_err = false;
                 while let Ok(msg) = out_rx.try_recv() {
                     if write_ws_frame(&mut ws, 0x1, msg.as_bytes()).is_err() {
@@ -234,7 +240,6 @@ fn run_ws_loop(
                     break;
                 }
 
-                // Periodic RFC 6455 Ping keepalive every 25s
                 if last_ping.elapsed() >= Duration::from_secs(25) {
                     last_ping = Instant::now();
                     if write_ws_frame(&mut ws, 0x9, b"ping").is_err() {
@@ -242,12 +247,14 @@ fn run_ws_loop(
                     }
                 }
 
-                // Non-blocking / short-timeout frame read
                 match read_ws_frame(&mut ws) {
                     Ok(Some((opcode, payload))) => match opcode {
                         0x1 => {
                             if let Ok(text) = String::from_utf8(payload) {
-                                handle_server_json(&text, &in_tx);
+                                if handle_server_json(&text, &device_id, &in_tx) && !registered {
+                                    registered = true;
+                                    let _ = in_tx.send(ConnectEvent::Connected);
+                                }
                             }
                         }
                         0x9 => {
@@ -412,20 +419,23 @@ fn read_exact_retry<R: Read>(r: &mut R, mut buf: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn handle_server_json(raw: &str, tx: &Sender<ConnectEvent>) {
+fn handle_server_json(raw: &str, my_device_id: &str, tx: &Sender<ConnectEvent>) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
+        return false;
     };
     let Some(msg_type) = val.get("type").and_then(|v| v.as_str()) else {
-        return;
+        return false;
     };
     match msg_type {
         "devices_updated" => {
             if let Some(arr) = val.get("devices") {
                 if let Ok(devs) = serde_json::from_value::<Vec<ApiConnectDevice>>(arr.clone()) {
+                    let has_me = devs.iter().any(|d| d.device_id == my_device_id);
                     let _ = tx.send(ConnectEvent::DevicesUpdated(devs));
+                    return has_me;
                 }
             }
+            false
         }
         "state_sync" => {
             let from_id = val
@@ -441,6 +451,7 @@ fn handle_server_json(raw: &str, tx: &Sender<ConnectEvent>) {
                     });
                 }
             }
+            false
         }
         "transfer_playback" => {
             let target = val
@@ -458,6 +469,7 @@ fn handle_server_json(raw: &str, tx: &Sender<ConnectEvent>) {
                 play,
                 devices: devs,
             });
+            false
         }
         "command" => {
             let cmd = val
@@ -475,7 +487,8 @@ fn handle_server_json(raw: &str, tx: &Sender<ConnectEvent>) {
                     payload,
                 });
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
