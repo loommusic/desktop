@@ -403,7 +403,7 @@ impl HomeView {
             TextInput::new(
                 "import-url-input",
                 "",
-                "Paste Spotify, Deezer, YouTube, SoundCloud, or Apple Music URL...",
+                "Paste Spotify, Deezer, YouTube, SoundCloud, Apple Music, or Liner URL...",
                 false,
                 cx,
             )

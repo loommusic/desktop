@@ -919,7 +919,7 @@ impl HomeView {
                         div()
                             .text_size(px(13.5))
                             .text_color(color(TEXT_SECONDARY))
-                            .child("Paste a public link from Spotify, Deezer, YouTube, SoundCloud, or Apple Music."),
+                            .child("Paste a public link from Spotify, Deezer, YouTube, SoundCloud, Apple Music, or Liner."),
                     ),
             )
             .child(
