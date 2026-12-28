@@ -1,4 +1,7 @@
+use super::shell::raised;
 use super::*;
+use crate::art::{Tint, woven};
+use crate::theme::{ACCENT_DISPLAY, ACCENT_INK, ON_ACCENT, current_accent_rgb};
 
 impl HomeView {
     // ─── Shared UI Primitives (ObjectFit::Cover Squares, Zero Wrapping, Domed Squircles) ─
@@ -15,14 +18,13 @@ impl HomeView {
             .items_center()
             .justify_center()
             .child(if let Some(image) = cached {
-                img(image)
+                img(crate::art::cover(&image, size_px))
                     .size(px(size_px))
                     .object_fit(ObjectFit::Cover)
                     .rounded(px(radius_px))
                     .into_any_element()
             } else {
-                // Luxury analog-grain fallback cover (no generic flat orange gradient!)
-                img("images/playlist-empty.jpg")
+                img(woven("weave", size_px, size_px, Tint::Over(current_accent_rgb())))
                     .size(px(size_px))
                     .object_fit(ObjectFit::Cover)
                     .rounded(px(radius_px))
@@ -31,7 +33,7 @@ impl HomeView {
     }
 
     /// Spotify-style 2×2 4-cover mosaic for playlists with ≥4 tracks, single cover for 1–3 tracks,
-    /// and our custom fine film-grain artwork (`images/playlist-empty.jpg`) for empty playlists!
+    /// and a plain woven tile for empty playlists.
     pub(super) fn render_playlist_art(
         &self,
         pl: &ApiPlaylist,
@@ -46,7 +48,7 @@ impl HomeView {
                     .rounded(px(radius_px))
                     .overflow_hidden()
                     .child(
-                        img(cached)
+                        img(crate::art::cover(&cached, size_px))
                             .size(px(size_px))
                             .object_fit(ObjectFit::Cover)
                             .rounded(px(radius_px)),
@@ -65,9 +67,9 @@ impl HomeView {
             let cell = |idx: usize| {
                 let u = &tile_urls[idx];
                 let base = if let Some(im) = self.image_cache.get(u).cloned() {
-                    img(im).size(px(half)).object_fit(ObjectFit::Cover)
+                    img(crate::art::cover(&im, half)).size(px(half)).object_fit(ObjectFit::Cover)
                 } else {
-                    img("images/playlist-empty.jpg")
+                    img(woven("weave", half, half, Tint::Over(current_accent_rgb())))
                         .size(px(half))
                         .object_fit(ObjectFit::Cover)
                 };
@@ -110,47 +112,27 @@ impl HomeView {
             return self.render_cover(Some(first_url.as_str()), size_px, radius_px);
         }
 
-        // Empty playlist -> luxury analog grain vinyl sleeve cover!
         div()
             .size(px(size_px))
             .flex_shrink_0()
             .rounded(px(radius_px))
             .overflow_hidden()
             .child(
-                img("images/playlist-empty.jpg")
+                img(woven("weave", size_px, size_px, Tint::Over(current_accent_rgb())))
                     .size(px(size_px))
                     .object_fit(ObjectFit::Cover)
                     .rounded(px(radius_px)),
             )
     }
 
-    /// True 1:1 square Liked Songs artwork using ObjectFit::Cover (never letterboxed 16:9!)
-    pub(super) fn render_liked_art(&self, size_px: f32, radius_px: f32, heart_px: f32) -> gpui::Div {
+    pub(super) fn render_liked_art(&self, size_px: f32, radius_px: f32) -> gpui::Div {
         div()
-            .relative()
             .size(px(size_px))
             .flex_shrink_0()
-            .rounded(px(radius_px))
-            .overflow_hidden()
             .child(
-                img("images/gradient.jpeg")
+                img(woven("liked", size_px, size_px, Tint::Over(current_accent_rgb())))
                     .size(px(size_px))
-                    .object_fit(ObjectFit::Cover)
                     .rounded(px(radius_px)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        svg()
-                            .path("icons/heart.svg")
-                            .size(px(heart_px))
-                            .text_color(color(TEXT_ON_BRAND)),
-                    ),
             )
     }
 
@@ -177,20 +159,34 @@ impl HomeView {
             .flex_shrink_0()
             .rounded_full()
             .overflow_hidden()
-            .bg(color(BRAND_PRIMARY))
+            .relative()
             .flex()
             .items_center()
             .justify_center()
+            .when(cached.is_none(), |d| {
+                // Darker cloth than the accent, so the initial stays readable.
+                let cloth = crate::theme::darken(current_accent_rgb(), 0.42);
+                d.child(
+                    img(woven("weave", size_px, size_px, Tint::Over(cloth)))
+                        .absolute()
+                        .inset_0()
+                        .size(px(size_px))
+                        .rounded_full(),
+                )
+            })
             .child(if let Some(image) = cached {
-                img(image)
+                img(crate::art::cover(&image, size_px))
                     .size(px(size_px))
                     .object_fit(ObjectFit::Cover)
                     .rounded_full()
                     .into_any_element()
             } else {
                 div()
-                    .text_size(px(size_px * 0.44))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .relative()
+                    .font_family(FONT_DISPLAY)
+                    .text_size(px(size_px * 0.54))
+                    .line_height(px(size_px))
+                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .text_color(color(TEXT_ON_BRAND))
                     .child(initial)
                     .into_any_element()
@@ -203,53 +199,41 @@ impl HomeView {
         label: impl Into<gpui::SharedString>,
         icon_path: Option<&'static str>,
     ) -> gpui::Stateful<gpui::Div> {
-        let label_s: gpui::SharedString = label.into();
+        self.flat_btn(id, label.into(), icon_path, ON_ACCENT)
+            .bg(color(BRAND_PRIMARY))
+            .hover(|s| s.bg(color(BRAND_HOVER)))
+    }
+
+    fn flat_btn(
+        &self,
+        id: &'static str,
+        label: gpui::SharedString,
+        icon_path: Option<&'static str>,
+        ink: u32,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
-            .h(px(38.0))
+            .h(px(40.0))
             .px(px(16.0))
-            .rounded(px(12.0))
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(color(0xF6956E), 0.0),
-                linear_color_stop(color(BRAND_PRIMARY), 1.0),
-            ))
-            .border_1()
-            .border_color(color(0xD8683C))
-            .shadow(vec![
-                make_inset_shadow(0xFFFFFF, 0.34, 1.5, 2.5),
-                make_inset_shadow(0x9E3D18, 0.16, -1.5, 2.5),
-                make_shadow(BRAND_PRIMARY, 0.26, 3.0, 10.0),
-            ])
-            .hover(|s| {
-                s.bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(color(0xF8A17D), 0.0),
-                    linear_color_stop(color(BRAND_HOVER), 1.0),
-                ))
-            })
-            .active(|s| s.opacity(0.92))
+            .flex_shrink_0()
+            .rounded(px(10.0))
+            .active(|s| s.opacity(0.9))
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .cursor_pointer()
             .when_some(icon_path, |d, icon| {
-                d.child(
-                    svg()
-                        .path(icon)
-                        .size(px(14.0))
-                        .text_color(color(TEXT_ON_BRAND)),
-                )
+                d.child(svg().path(icon).size(px(15.0)).text_color(color(ink)))
             })
             .child(
                 div()
                     .whitespace_nowrap()
-                    .text_size(px(13.0))
+                    .text_size(px(13.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(color(TEXT_ON_BRAND))
-                    .child(label_s),
+                    .text_color(color(ink))
+                    .child(label),
             )
     }
 
@@ -259,393 +243,64 @@ impl HomeView {
         label: impl Into<gpui::SharedString>,
         icon_path: Option<&'static str>,
     ) -> gpui::Stateful<gpui::Div> {
-        let label_s: gpui::SharedString = label.into();
-        div()
-            .id(id)
-            .h(px(38.0))
-            .px(px(14.0))
-            .rounded(px(12.0))
-            .bg(if crate::theme::is_dark_mode() {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(color(BG_SUBTLE), 0.0),
-                    linear_color_stop(color(BG_ALABASTER), 1.0),
-                )
-            } else {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(color(BG_WHITE), 0.0),
-                    linear_color_stop(color(0xF5F5F8), 1.0),
-                )
-            })
-            .border_1()
-            .border_color(color(BORDER_DEFAULT))
-            .shadow(vec![
-                make_inset_shadow(0xFFFFFF, 0.9, 1.0, 2.0),
-                make_shadow(0x111114, 0.04, 1.5, 4.0),
-            ])
-            .hover(|s| s.bg(color(BG_HOVER)).border_color(color(0xD0D0DA)))
-            .active(|s| s.opacity(0.92))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(7.0))
-            .cursor_pointer()
-            .when_some(icon_path, |d, icon| {
-                d.child(
-                    svg()
-                        .path(icon)
-                        .size(px(14.0))
-                        .text_color(color(TEXT_SECONDARY)),
-                )
-            })
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_size(px(13.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(color(TEXT_PRIMARY))
-                    .child(label_s),
-            )
+        self.flat_btn(id, label.into(), icon_path, TEXT_PRIMARY)
+            .bg(color(BG_SUBTLE))
+            .hover(|s| s.bg(color(BG_HOVER)))
     }
 
-    // ─── Unified 52px Top Bar (Always Present, Even on Live Lyrics!) ────────────
+    // ─── Lyrics Top Bar (transparent, over the artwork) ─────────────────────────
 
-    pub(super) fn render_top_bar(&self, dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_items: [(Page, &str, &str, &str); 4] = [
-            (Page::Home, "Home", "icons/home.svg", "icons/home-outline.svg"),
-            (Page::Search, "Search", "icons/search.svg", "icons/search.svg"),
-            (
-                Page::Library,
-                "Library",
-                "icons/library.svg",
-                "icons/library-outline.svg",
-            ),
-            (
-                Page::Wrapped,
-                "Wrapped",
-                "icons/wrapped.svg",
-                "icons/wrapped-outline.svg",
-            ),
-        ];
-
-        let pill_index = if dark { None } else { self.page.top_nav_index() };
-        let can_back = self.lyrics_open || self.nav_pos > 0;
-        let can_fwd = !self.lyrics_open && self.nav_pos + 1 < self.nav_history.len();
-        let display_name = self
-            .user
-            .display_name
-            .clone()
-            .unwrap_or_else(|| self.user.username.clone());
-        let on_settings = !dark && self.page == Page::Settings;
-
+    pub(super) fn render_lyrics_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .h(px(52.0))
+            .h(px(56.0))
             .w_full()
             .flex_shrink_0()
-            .bg(if dark {
-                color_alpha(0x00000000)
-            } else {
-                color(BG_WHITE)
-            })
-            .when(!dark, |d| d.border_b_1().border_color(color(BORDER_SUBTLE)))
             .pl(px(14.0))
             .pr(px(8.0))
             .flex()
             .flex_row()
             .items_center()
-            // Left: Brand + Real Back/Forward Page History
             .child(
                 div()
-                    .h_full()
+                    .id("lyrics-back-pill")
+                    .h(px(38.0))
+                    .px(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(color_alpha(0xFFFFFF1F))
+                    .hover(|s| s.bg(color_alpha(0xFFFFFF33)))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(if dark {
+                    .gap(px(7.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, win, cx| {
+                        if win.is_fullscreen() {
+                            win.toggle_fullscreen();
+                        }
+                        this.set_lyrics_open(false, cx);
+                    }))
+                    .child(
+                        svg()
+                            .path("icons/chevron-down.svg")
+                            .size(px(14.0))
+                            .text_color(color(TEXT_ON_BRAND)),
+                    )
+                    .child(
                         div()
-                            .id("lyrics-back-pill")
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(color_alpha(0xFFFFFF16))
-                            .hover(|s| s.bg(color_alpha(0xFFFFFF26)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, win, cx| {
-                                if win.is_fullscreen() {
-                                    win.toggle_fullscreen();
-                                }
-                                this.set_lyrics_open(false, cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path("icons/chevron-down.svg")
-                                    .size(px(14.0))
-                                    .text_color(color(TEXT_ON_BRAND)),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(color(TEXT_ON_BRAND))
-                                    .child("Back"),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("top-brand")
-                                    .h(px(34.0))
-                                    .px(px(8.0))
-                                    .rounded(px(10.0))
-                                    .hover(|s| s.bg(color(BG_ALABASTER)))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.navigate(Page::Home, cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/loom.svg")
-                                            .size(px(22.0))
-                                            .text_color(color(BRAND_PRIMARY)),
-                                    )
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(15.5))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(color(TEXT_PRIMARY))
-                                            .child("Loom"),
-                                    ),
-                            )
-                            .child(div().w(px(1.0)).h(px(16.0)).bg(color(BORDER_SUBTLE)))
-                            .child(
-                                div()
-                                    .id("nav-back")
-                                    .size(px(28.0))
-                                    .rounded(px(8.0))
-                                    .when(can_back, |d| {
-                                        d.hover(|s| s.bg(color(BG_SUBTLE))).cursor_pointer()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.go_back(cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron-left.svg")
-                                            .size(px(14.0))
-                                            .text_color(if can_back {
-                                                color(TEXT_PRIMARY)
-                                            } else {
-                                                color(0xD0D0DA)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("nav-fwd")
-                                    .size(px(28.0))
-                                    .rounded(px(8.0))
-                                    .when(can_fwd, |d| {
-                                        d.hover(|s| s.bg(color(BG_SUBTLE))).cursor_pointer()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.go_forward(cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path("icons/chevron-right.svg")
-                                            .size(px(14.0))
-                                            .text_color(if can_fwd {
-                                                color(TEXT_PRIMARY)
-                                            } else {
-                                                color(0xD0D0DA)
-                                            }),
-                                    ),
-                            )
-                            .into_any_element()
-                    }),
+                            .whitespace_nowrap()
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(color(TEXT_ON_BRAND))
+                            .child("Back"),
+                    ),
             )
-            // Drag Spacer 1
             .child(
                 div()
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
-            // Center Segmented Nav (clean open drag space during Lyrics Theater)
-            .when(!dark, |d| {
-                d.child(
-                    div()
-                        .relative()
-                        .h(px(36.0))
-                        .p(px(3.0))
-                        .rounded(px(12.0))
-                        .bg(color(BG_SUBTLE))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .when_some(pill_index, |nav, idx| {
-                            let target_x = (idx as f32) * 94.0;
-                            nav.child(
-                                div()
-                                    .absolute()
-                                    .top(px(3.0))
-                                    .left(px(3.0))
-                                    .w(px(94.0))
-                                    .h(px(30.0))
-                                    .rounded(px(9.0))
-                                    .bg(color(BG_WHITE))
-                                    .shadow(vec![make_shadow(0x111114, 0.08, 1.5, 5.0)])
-                                    .with_spring(
-                                        "top-nav-pill",
-                                        SpringAnimation::new(SpringConfig::new(420.0, 32.0, 1.0))
-                                            .to(target_x),
-                                        |el, x| el.left(px(3.0 + x)),
-                                    ),
-                            )
-                        })
-                        .children(nav_items.into_iter().enumerate().map(
-                            |(idx, (target_page, label, active_icon, idle_icon))| {
-                                let is_active = pill_index == Some(idx);
-                                div()
-                                    .id(ElementId::Name(format!("nav-{label}").into()))
-                                    .relative()
-                                    .w(px(94.0))
-                                    .h(px(30.0))
-                                    .rounded(px(9.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                        this.navigate(target_page.clone(), cx);
-                                    }))
-                                    .child(
-                                        svg()
-                                            .path(if is_active { active_icon } else { idle_icon })
-                                            .size(px(14.0))
-                                            .text_color(if is_active {
-                                                color(BRAND_PRIMARY)
-                                            } else {
-                                                color(TEXT_MUTED)
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(12.5))
-                                            .font_weight(if is_active {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_color(if is_active {
-                                                color(TEXT_PRIMARY)
-                                            } else {
-                                                color(TEXT_SECONDARY)
-                                            })
-                                            .child(label),
-                                    )
-                            },
-                        )),
-                )
-            })
-            // Drag Spacer 2
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            // Right: Account/Settings Pill (in light mode) + Always-Present Window Controls (─ ▢ ×)
-            .child(
-                div()
-                    .h_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when(!dark, |d| {
-                        d.child(
-                            div()
-                                .id("top-profile-btn")
-                                .h(px(34.0))
-                                .pl(px(4.0))
-                                .pr(px(10.0))
-                                .rounded_full()
-                                .bg(if on_settings {
-                                    color(BRAND_TINT)
-                                } else {
-                                    color(BG_ALABASTER)
-                                })
-                                .border_1()
-                                .border_color(if on_settings {
-                                    color(BRAND_PEACH)
-                                } else {
-                                    color(BORDER_SUBTLE)
-                                })
-                                .hover(|s| {
-                                    s.bg(color(BG_SUBTLE)).border_color(color(BORDER_DEFAULT))
-                                })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _ev, _win, cx| {
-                                    this.navigate(Page::Settings, cx);
-                                }))
-                                .child(self.render_user_avatar(24.0))
-                                .child(
-                                    div()
-                                        .max_w(px(108.0))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child(display_name),
-                                )
-                                .child(
-                                    svg()
-                                        .path("icons/settings.svg")
-                                        .size(px(13.5))
-                                        .text_color(if on_settings {
-                                            color(BRAND_PRIMARY)
-                                        } else {
-                                            color(TEXT_MUTED)
-                                        }),
-                                ),
-                        )
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(color(BORDER_SUBTLE)))
-                    })
-                    .child(self.window_chrome.clone()),
-            )
+            .child(self.window_chrome.clone())
     }
 
     // ─── Crisp Uncluttered Track Row (Right-Click + Subtle ••• Context Menu!) ───
@@ -740,26 +395,19 @@ impl HomeView {
         let rem_rclick = removable_item_id.clone();
         let track_more = track;
         let rem_more = removable_item_id;
-        let wide = self.viewport_w >= 1120.0;
+        let wide = self.panel_width() >= 900.0;
 
         div()
             .id(ElementId::Name(format!("{id_prefix}-{idx}").into()))
-            .h(px(58.0))
+            .h(px(60.0))
             .w_full()
             .px(px(12.0))
-            .rounded(px(12.0))
-            .bg(if is_current {
-                color(BRAND_TINT)
-            } else {
-                color(BG_WHITE)
+            .rounded(px(10.0))
+            .when(is_current, |d| {
+                d.bg(if crate::theme::is_dark_mode() { color(BG_SUBTLE) } else { color(BG_WHITE) })
+                    .shadow(vec![make_shadow(0x111114, 0.06, 1.0, 4.0)])
             })
-            .hover(|s| {
-                s.bg(if is_current {
-                    color(BRAND_TINT)
-                } else {
-                    color(BG_ALABASTER)
-                })
-            })
+            .when(!is_current, |d| d.hover(|s| s.bg(color(BG_HOVER))))
             .flex()
             .flex_row()
             .items_center()
@@ -801,10 +449,10 @@ impl HomeView {
                             .into_any_element()
                     } else {
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if is_current {
-                                color(BRAND_PRIMARY)
+                                color(ACCENT_INK)
                             } else {
                                 color(TEXT_MUTED)
                             })
@@ -813,7 +461,7 @@ impl HomeView {
                     }),
             )
             // Square 1:1 Cover
-            .child(self.render_cover(cover_url.as_deref(), 42.0, 9.0))
+            .child(self.render_cover(cover_url.as_deref(), 44.0, 8.0))
             // Title + Artist (Strictly Single Line Ellipsis)
             .child(
                 div()
@@ -828,10 +476,10 @@ impl HomeView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(13.5))
+                            .text_size(px(14.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if is_current {
-                                color(BRAND_PRIMARY)
+                                color(ACCENT_INK)
                             } else {
                                 color(TEXT_PRIMARY)
                             })
@@ -840,9 +488,9 @@ impl HomeView {
                     .child(self.render_artist_links(
                         format!("{id_prefix}-r-{idx}"),
                         &artists_vec,
-                        12.0,
+                        12.5,
                         color(TEXT_SECONDARY),
-                        color(BRAND_PRIMARY),
+                        color(ACCENT_INK),
                         cx,
                     )),
             )
@@ -855,7 +503,7 @@ impl HomeView {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .text_color(color(TEXT_MUTED))
                         .child(album),
                 )
@@ -876,7 +524,7 @@ impl HomeView {
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(color(TEXT_MUTED))
                     .child(dur),
             )
@@ -944,19 +592,9 @@ impl HomeView {
             .h(px(62.0))
             .w_full()
             .px(px(10.0))
-            .rounded(px(13.0))
-            .bg(if is_current {
-                color(BRAND_TINT)
-            } else {
-                color(BG_WHITE)
-            })
-            .hover(|s| {
-                s.bg(if is_current {
-                    color(BRAND_TINT)
-                } else {
-                    color(BG_ALABASTER)
-                })
-            })
+            .rounded(px(10.0))
+            .when(is_current, |d| d.bg(color(BRAND_TINT)))
+            .when(!is_current, |d| d.hover(|s| s.bg(color(BG_ALABASTER))))
             .flex()
             .flex_row()
             .items_center()
@@ -977,7 +615,7 @@ impl HomeView {
                     this.play_track(track_play.clone(), Some(queue.clone()), cx);
                 }
             }))
-            .child(self.render_cover(cover_url.as_deref(), 46.0, 10.0))
+            .child(self.render_cover(cover_url.as_deref(), 46.0, 8.0))
             .child(
                 div()
                     .flex_1()
@@ -991,10 +629,10 @@ impl HomeView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(13.5))
+                            .text_size(px(14.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if is_current {
-                                color(BRAND_PRIMARY)
+                                color(ACCENT_INK)
                             } else {
                                 color(TEXT_PRIMARY)
                             })
@@ -1003,9 +641,9 @@ impl HomeView {
                     .child(self.render_artist_links(
                         format!("{id_prefix}-c-{idx}"),
                         &artists_vec,
-                        12.0,
+                        12.5,
                         color(TEXT_SECONDARY),
-                        color(BRAND_PRIMARY),
+                        color(ACCENT_INK),
                         cx,
                     )),
             )
@@ -1013,7 +651,7 @@ impl HomeView {
                 d.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(color(TEXT_MUTED))
                         .child(dur),
                 )
@@ -1047,12 +685,17 @@ impl HomeView {
 
     /// Helper: fluid usable content width accounting for Queue drawer
     pub(super) fn content_width(&self) -> f32 {
-        (self.viewport_w - if self.queue_open { 344.0 } else { 0.0 }).max(700.0)
+        (self.panel_width() - if self.queue_open { 344.0 } else { 0.0 }).max(560.0)
+    }
+
+    /// Width of the rounded panel beside the rail.
+    pub(super) fn panel_width(&self) -> f32 {
+        self.viewport_w - shell::RAIL_W - shell::FRAME_PAD
     }
 
     /// Helper: fluid horizontal padding (never leaves giant empty white side gutters in fullscreen!)
     pub(super) fn page_pad_x(&self) -> f32 {
-        (self.content_width() * 0.032).clamp(24.0, 48.0)
+        (self.content_width() * 0.032).clamp(28.0, 48.0)
     }
 
     /// Helper: compute exact square card size to fill full width cleanly across N columns
@@ -1070,12 +713,12 @@ impl HomeView {
             .flex()
             .flex_row()
             .items_baseline()
-            .gap(px(6.0))
+            .gap(px(6.5))
             .child(
                 div()
                     .font_family(FONT_DISPLAY)
-                    .text_size(px(22.0))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_size(px(26.0))
+                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
                     .text_color(color(TEXT_PRIMARY))
                     .child(lead.to_string()),
             )
@@ -1083,9 +726,9 @@ impl HomeView {
                 d.child(
                     div()
                         .font_family(FONT_DISPLAY)
-                        .text_size(px(22.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(color(BRAND_PRIMARY))
+                        .text_size(px(26.0))
+                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                        .text_color(color(ACCENT_DISPLAY))
                         .child(accent.to_string()),
                 )
             })
@@ -1127,10 +770,8 @@ impl HomeView {
             .flex_col()
             .child(
                 div()
-                    .h(px(54.0))
+                    .h(px(64.0))
                     .px(px(18.0))
-                    .border_b_1()
-                    .border_color(color(BORDER_SUBTLE))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1144,10 +785,10 @@ impl HomeView {
                             .child(
                                 div()
                                     .font_family(FONT_DISPLAY)
-                                    .text_size(px(17.0))
+                                    .text_size(px(22.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(color(TEXT_PRIMARY))
-                                    .child("Up Next"),
+                                    .child("Up next"),
                             )
                             .child(
                                 div()
@@ -1232,7 +873,7 @@ impl HomeView {
                                         .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(color(TEXT_MUTED))
-                                        .child("NOW PLAYING"),
+                                        .child("Now playing"),
                                 )
                                 .child(
                                     div()
@@ -1261,7 +902,7 @@ impl HomeView {
                                                         .text_ellipsis()
                                                         .text_size(px(13.0))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(color(BRAND_PRIMARY))
+                                                        .text_color(color(crate::theme::ACCENT_INK))
                                                         .child(title),
                                                 )
                                                 .child(
@@ -1289,7 +930,7 @@ impl HomeView {
                                     .text_size(px(11.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(color(TEXT_MUTED))
-                                    .child("NEXT IN QUEUE"),
+                                    .child("Next in queue"),
                             )
                             .child(if upcoming.is_empty() {
                                 div()
@@ -1763,10 +1404,6 @@ impl HomeView {
         div()
             .w_full()
             .flex_shrink_0()
-            .bg(color(BG_WHITE))
-            .px(px(14.0))
-            .pt(px(4.0))
-            .pb(px(12.0))
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -1799,13 +1436,13 @@ impl HomeView {
                                     svg()
                                         .path("icons/devices.svg")
                                         .size(px(13.5))
-                                        .text_color(color(TEXT_ON_BRAND)),
+                                        .text_color(color(ON_ACCENT)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(color(TEXT_ON_BRAND))
+                                        .text_color(color(ON_ACCENT))
                                         .child(format!("Listening on {rname}")),
                                 ),
                         )
@@ -1813,7 +1450,7 @@ impl HomeView {
                             div()
                                 .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(color(TEXT_ON_BRAND))
+                                .text_color(color(ON_ACCENT))
                                 .opacity(0.9)
                                 .child("Switch device"),
                         ),
@@ -1821,16 +1458,15 @@ impl HomeView {
             })
             .child(
                 div()
-                    .h(px(72.0))
+                    .h(px(80.0))
                     .w_full()
-                    .px(px(16.0))
-                    .rounded(px(18.0))
-                    .bg(color(0xF7F7FA))
-                    .border_1()
-                    .border_color(color(0xEAEAF0))
+                    .pl(px(12.0))
+                    .pr(px(14.0))
+                    .rounded(px(14.0))
+                    .bg(raised())
                     .shadow(vec![
-                        make_shadow(0x111114, 0.05, 4.0, 16.0),
-                        make_inset_shadow(0xFFFFFF, 0.85, 1.0, 0.0),
+                        make_shadow(0x111114, 0.06, 1.0, 5.0),
+                        make_shadow(0x111114, 0.15, 10.0, 32.0),
                     ])
                     .flex()
                     .flex_row()
@@ -1840,7 +1476,7 @@ impl HomeView {
                     // Left: Cover + Compact Meta + Tucked Heart (never awkwardly floating far away!)
                     .child(
                         div()
-                            .w(px(280.0))
+                            .w(px(258.0))
                             .flex_shrink_0()
                             .flex()
                             .flex_row()
@@ -1849,7 +1485,7 @@ impl HomeView {
                             .child(
                                 div()
                                     .id("player-cover-btn")
-                                    .rounded(px(11.0))
+                                    .rounded(px(9.0))
                                     .cursor_pointer()
                                     .shadow(vec![make_shadow(0x111114, 0.12, 2.0, 8.0)])
                                     .hover(|s| s.opacity(0.92))
@@ -1860,13 +1496,13 @@ impl HomeView {
                                     }))
                                     .child(self.render_cover(
                                         track.as_ref().and_then(|t| t.cover_url.as_deref()),
-                                        48.0,
-                                        11.0,
+                                        56.0,
+                                        9.0,
                                     )),
                             )
                             .child(
                                 div()
-                                    .max_w(px(174.0))
+                                    .max_w(px(150.0))
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
@@ -1877,7 +1513,7 @@ impl HomeView {
                                             .whitespace_nowrap()
                                             .overflow_hidden()
                                             .text_ellipsis()
-                                            .text_size(px(13.5))
+                                            .text_size(px(14.0))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(color(TEXT_PRIMARY))
                                             .child(
@@ -1893,7 +1529,7 @@ impl HomeView {
                                             &t.artists,
                                             12.0,
                                             color(TEXT_MUTED),
-                                            color(BRAND_PRIMARY),
+                                            color(ACCENT_INK),
                                             cx,
                                         )
                                     } else {
@@ -2013,24 +1649,10 @@ impl HomeView {
                                     .child(
                                         div()
                                             .id("player-play-pause")
-                                            .size(px(36.0))
+                                            .size(px(40.0))
                                             .rounded_full()
-                                            .bg(linear_gradient(
-                                                180.0,
-                                                linear_color_stop(color(0xF5936B), 0.0),
-                                                linear_color_stop(color(BRAND_PRIMARY), 1.0),
-                                            ))
-                                            .shadow(vec![
-                                                make_inset_shadow(0xFFFFFF, 0.32, 1.0, 2.0),
-                                                make_shadow(BRAND_PRIMARY, 0.30, 3.0, 10.0),
-                                            ])
-                                            .hover(|s| {
-                                                s.bg(linear_gradient(
-                                                    180.0,
-                                                    linear_color_stop(color(0xF79F7A), 0.0),
-                                                    linear_color_stop(color(BRAND_HOVER), 1.0),
-                                                ))
-                                            })
+                                            .bg(color(BRAND_PRIMARY))
+                                            .hover(|s| s.bg(color(BRAND_HOVER)))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -2042,7 +1664,7 @@ impl HomeView {
                                                 div()
                                                     .text_size(px(11.0))
                                                     .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(color(TEXT_ON_BRAND))
+                                                    .text_color(color(ON_ACCENT))
                                                     .child("•••")
                                                     .into_any_element()
                                             } else {
@@ -2052,8 +1674,8 @@ impl HomeView {
                                                     } else {
                                                         "icons/play.svg"
                                                     })
-                                                    .size(px(14.5))
-                                                    .text_color(color(TEXT_ON_BRAND))
+                                                    .size(px(16.0))
+                                                    .text_color(color(ON_ACCENT))
                                                     .into_any_element()
                                             }),
                                     )
@@ -2122,9 +1744,10 @@ impl HomeView {
                                     .gap(px(10.0))
                                     .child(
                                         div()
-                                            .w(px(36.0))
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .w(px(42.0))
+.flex_shrink_0()
+.whitespace_nowrap()
+                                            .text_size(px(12.0))
                                             .text_color(color(TEXT_MUTED))
                                             .child(api::format_ms(self.position_ms)),
                                     )
@@ -2175,51 +1798,37 @@ impl HomeView {
                                                     .child(
                                                         div()
                                                             .relative()
-                                                            .h(px(if seek_active {
-                                                                5.0
-                                                            } else {
-                                                                3.5
-                                                            }))
                                                             .w_full()
-                                                            .rounded_full()
-                                                            .bg(color(0xE2E2EA))
+                                                            .child(self.render_thread(
+                                                                progress,
+                                                                self.is_playing && !self.seeking,
+                                                                if self.is_playing { 4.0 } else { 0.0 },
+                                                                color(BRAND_PRIMARY),
+                                                                Some(color(0xE2E2EA)),
+                                                            ))
                                                             .child(
                                                                 div()
-                                                                    .h_full()
-                                                                    .w(gpui::relative(progress))
+                                                                    .absolute()
+                                                                    .top(px(if seek_active { -1.0 } else { 0.0 }))
+                                                                    .left(gpui::relative(progress))
+                                                                    .ml(px(if seek_active { -7.0 } else { -6.0 }))
+                                                                    .size(px(if seek_active { 14.0 } else { 12.0 }))
                                                                     .rounded_full()
-                                                                    .bg(color(BRAND_PRIMARY)),
-                                                            )
-                                                            .when(seek_active, |d| {
-                                                                d.child(
-                                                                    div()
-                                                                        .absolute()
-                                                                        .top(px(-3.0))
-                                                                        .left(gpui::relative(
-                                                                            progress,
-                                                                        ))
-                                                                        .ml(px(-5.5))
-                                                                        .size(px(11.0))
-                                                                        .rounded_full()
-                                                                        .bg(color(BRAND_PRIMARY))
-                                                                        .shadow(vec![make_shadow(
-                                                                            BRAND_PRIMARY,
-                                                                            0.35,
-                                                                            1.0,
-                                                                            5.0,
-                                                                        )]),
-                                                                )
-                                                            }),
+                                                                    .bg(raised())
+                                                                    .border_3()
+                                                                    .border_color(color(BRAND_PRIMARY)),
+                                                            ),
                                                     ),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .w(px(36.0))
+                                            .w(px(42.0))
+.flex_shrink_0()
+.whitespace_nowrap()
                                             .flex()
                                             .justify_end()
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_size(px(12.0))
                                             .text_color(color(TEXT_MUTED))
                                             .child(
                                                 if track
@@ -2238,13 +1847,13 @@ impl HomeView {
                     // Right: Clean Icon-Only Studio Toolbar (Lyrics • Queue • Volume • Expand)
                     .child(
                         div()
-                            .w(px(280.0))
+                            .w(px(258.0))
                             .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_end()
-                            .gap(px(4.0))
+                            .gap(px(1.0))
                             // Windows-Tray Style Up-Arrow next to Lyrics Mic (Audio FX & Future Studio Tools!)
                             .child({
                                 let fx_on = self.has_active_fx();
@@ -2275,11 +1884,7 @@ impl HomeView {
                                     }))
                                     .child(
                                         svg()
-                                            .path(if open {
-                                                "icons/chevron-down.svg"
-                                            } else {
-                                                "icons/chevron-up.svg"
-                                            })
+                                            .path("icons/sliders.svg")
                                             .size(px(14.0))
                                             .text_color(if open || fx_on {
                                                 color(BRAND_PRIMARY)
@@ -2412,6 +2017,9 @@ impl HomeView {
                             .child(
                                 div()
                                     .id("player-mute-btn")
+                                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _win, cx| {
+                                        this.volume_from_scroll(ev, cx);
+                                    }))
                                     .size(px(32.0))
                                     .rounded(px(9.0))
                                     .hover(|s| s.bg(color(0xEAEAF2)))
@@ -2435,7 +2043,7 @@ impl HomeView {
                             )
                             .child(
                                 div()
-                                    .w(px(92.0))
+                                    .w(px(62.0))
                                     .mr(px(4.0))
                                     .on_children_prepainted({
                                         let entity = cx.entity().clone();
@@ -2450,7 +2058,10 @@ impl HomeView {
                                     .child(
                                         div()
                                             .id("player-vol-track")
-                                            .h(px(16.0))
+                                            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _win, cx| {
+                                                this.volume_from_scroll(ev, cx);
+                                            }))
+                                            .h(px(28.0))
                                             .w_full()
                                             .flex()
                                             .items_center()
@@ -2563,11 +2174,11 @@ impl HomeView {
                 div()
                     .id("connect-popover-card")
                     .absolute()
-                    .right(px(28.0))
-                    .bottom(px(96.0))
+                    .right(px(20.0))
+                    .bottom(px(112.0))
                     .w(px(312.0))
                     .p(px(16.0))
-                    .rounded(px(18.0))
+                    .rounded(px(14.0))
                     .bg(color(BG_WHITE))
                     .border_1()
                     .border_color(color(BORDER_DEFAULT))
@@ -2623,7 +2234,7 @@ impl HomeView {
                         div()
                             .id("connect-pick-self")
                             .p(px(11.0))
-                            .rounded(px(13.0))
+                            .rounded(px(10.0))
                             .bg(if this_is_active {
                                 color(BRAND_TINT)
                             } else {
@@ -2732,7 +2343,7 @@ impl HomeView {
                             .text_size(px(10.5))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(color(TEXT_MUTED))
-                            .child("SELECT ANOTHER DEVICE"),
+                            .child("Select another device"),
                     )
                     .child(if other_devices.is_empty() {
                         div()

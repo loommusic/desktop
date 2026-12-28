@@ -1,4 +1,7 @@
+use super::shell::raised;
 use super::*;
+use crate::art::{Tint, woven};
+use crate::theme::{ACCENT_INK, ON_ACCENT, current_accent_rgb, on_accent_for, raw_color};
 
 impl HomeView {
     // ─── Page 7: Editorial Magazine Wrapped Showcase (Zero SaaS KPI Boxes!) ─────
@@ -34,7 +37,7 @@ impl HomeView {
                     .items_center()
                     .justify_between()
                     .gap(px(16.0))
-                    .child(self.render_section_heading("Your Loom", "Wrapped"))
+                    .child(self.render_page_title("Your", "Wrapped"))
                     .child(
                         div()
                             .relative()
@@ -106,493 +109,268 @@ impl HomeView {
                     .child("Composing your listening story...")
                     .into_any_element()
             } else if let Some(w) = &self.wrapped_data {
-                let peak_str = w
-                    .peak_listening_hour
-                    .map(|h| format!("{h:02}:00"))
-                    .unwrap_or_else(|| "—".to_string());
-                let max_artist_plays = w.top_artists.first().map(|a| a.plays.max(1)).unwrap_or(1);
-                let total_artist_plays: u64 =
-                    w.top_artists.iter().map(|a| a.plays).sum::<u64>().max(1);
-                let top_artist_name = w
-                    .top_artists
-                    .first()
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| "Discovering".to_string());
-                let top_track = w.top_tracks.first().cloned();
-                let time_headline = if w.total_minutes >= 60 {
+                let headline = if w.total_minutes >= 60 {
                     format!("{}h {}m", w.total_minutes / 60, w.total_minutes % 60)
                 } else {
                     format!("{} min", w.total_minutes)
                 };
-                let period_label = periods[active_p_idx].1;
+                let caption = match w.top_artists.first() {
+                    Some(a) => format!("of pure music, mostly with {}.", a.name),
+                    None => "of pure music.".to_string(),
+                };
+                let max_plays = w.top_artists.first().map(|a| a.plays.max(1)).unwrap_or(1) as f32;
+                let plural = |n: u64, one: &str| format!("{one}{}", if n == 1 { "" } else { "s" });
+                let mut stats = vec![
+                    (w.total_plays.to_string(), plural(w.total_plays, "play")),
+                    (w.active_days_count.to_string(), plural(w.active_days_count, "active day")),
+                ];
+                if let Some(h) = w.peak_listening_hour {
+                    stats.push((format!("{h:02}:00"), "peak hour".into()));
+                }
+                let poster_w = (self.content_width() - pad_x * 2.0).floor();
+                let step_w = (poster_w / 120.0).ceil() * 120.0;
+                let ink = color(ON_ACCENT);
 
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(26.0))
-                    // Editorial Magazine Spotlight Poster
+                    .gap(px(40.0))
                     .child(
                         div()
                             .relative()
                             .w_full()
-                            .min_h(px(236.0))
-                            .rounded(px(22.0))
-                            .overflow_hidden()
-                            .shadow(vec![make_shadow(BRAND_PRIMARY, 0.22, 12.0, 34.0)])
-                            // Lush textured warm gradient poster art (with matching 22px radius)
+                            .h(px(376.0))
                             .child(
-                                img("images/gradient.jpeg")
+                                img(woven("wrapped", step_w, 376.0, Tint::Over(current_accent_rgb())))
                                     .absolute()
                                     .inset_0()
                                     .size_full()
-                                    .rounded(px(22.0))
+                                    .rounded(px(14.0))
                                     .object_fit(ObjectFit::Cover),
-                            )
-                            // Deep cinematic editorial scrim for razor-sharp white display typography
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .rounded(px(22.0))
-                                    .bg(linear_gradient(
-                                        125.0,
-                                        linear_color_stop(color_alpha(0x16121ACC), 0.0),
-                                        linear_color_stop(color_alpha(0x2A181299), 1.0),
-                                    )),
                             )
                             .child(
                                 div()
                                     .relative()
-                                    .w_full()
-                                    .p(px(34.0))
+                                    .size_full()
+                                    .p(px(38.0))
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
+                                    .flex_col()
                                     .justify_between()
-                                    .gap(px(28.0))
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(12.0))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .px(px(10.0))
-                                                            .py(px(3.0))
-                                                            .rounded_full()
-                                                            .bg(color_alpha(0xFFFFFF22))
-                                                            .text_size(px(11.0))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(color(TEXT_ON_BRAND))
-                                                            .child(format!(
-                                                                "SOUND REPORT • {}",
-                                                                period_label.to_uppercase()
-                                                            )),
-                                                    ),
+                                                    .font_family(FONT_DISPLAY)
+                                                    .text_size(px(if headline.len() > 7 || poster_w < 960.0 { 104.0 } else { 140.0 }))
+                                                    .line_height(px(126.0))
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                    .whitespace_nowrap()
+                                                    .text_color(ink)
+                                                    .child(headline),
                                             )
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_baseline()
-                                                    .gap(px(14.0))
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_DISPLAY)
-                                                            .text_size(px(54.0))
-                                                            .line_height(px(58.0))
-                                                            .font_weight(
-                                                                gpui::FontWeight::EXTRA_BOLD,
-                                                            )
-                                                            .text_color(color(TEXT_ON_BRAND))
-                                                            .child(time_headline),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_DISPLAY)
-                                                            .text_size(px(18.0))
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(color_alpha(0xFFFFFFBB))
-                                                            .child("of pure music"),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(15.0))
-                                                    .text_color(color_alpha(0xFFFFFFDD))
-                                                    .child(format!(
-                                                        "Your #1 artist was {top_artist_name}."
-                                                    )),
-                                            )
-                                            // Woven editorial glass badges (replaces sterile SaaS boxes!)
-                                            .child(
-                                                div()
-                                                    .pt(px(6.0))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .gap(px(10.0))
-                                                    .children(
-                                                        [
-                                                            format!("{} plays", w.total_plays),
-                                                            format!(
-                                                                "{} active days",
-                                                                w.active_days_count
-                                                            ),
-                                                            format!("Peak listening • {peak_str}"),
-                                                        ]
-                                                        .into_iter()
-                                                        .map(|pill| {
-                                                            div()
-                                                                .px(px(14.0))
-                                                                .py(px(7.0))
-                                                                .rounded_full()
-                                                                .bg(color_alpha(0xFFFFFF1C))
-                                                                .border_1()
-                                                                .border_color(color_alpha(
-                                                                    0xFFFFFF2A,
-                                                                ))
-                                                                .text_size(px(12.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(color(TEXT_ON_BRAND))
-                                                                .child(pill)
-                                                        }),
-                                                    ),
+                                                    .mt(px(14.0))
+                                                    .text_size(px(19.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(ink)
+                                                    .child(caption),
                                             ),
                                     )
-                                    // Right: #1 Track Vinyl Spotlight
-                                    .when_some(top_track, |d, tt| {
-                                        let cov = tt.cover_url.clone();
-                                        d.child(
+                                    .child(div().flex().flex_row().gap(px(44.0)).children(stats.into_iter().map(
+                                        |(value, label)| {
                                             div()
-                                                .flex_shrink_0()
-                                                .p(px(14.0))
-                                                .rounded(px(18.0))
-                                                .bg(color_alpha(0x00000038))
-                                                .border_1()
-                                                .border_color(color_alpha(0xFFFFFF22))
-                                                .flex()
-                                                .flex_col()
-                                                .items_center()
-                                                .gap(px(10.0))
                                                 .child(
                                                     div()
-                                                        .rounded(px(14.0))
-                                                        .shadow(vec![make_shadow(
-                                                            0x000000, 0.36, 10.0, 24.0,
-                                                        )])
-                                                        .child(self.render_cover(
-                                                            cov.as_deref(),
-                                                            134.0,
-                                                            14.0,
-                                                        )),
+                                                        .font_family(FONT_DISPLAY)
+                                                        .text_size(px(30.0))
+                                                        .line_height(px(34.0))
+                                                        .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                                        .text_color(ink)
+                                                        .child(value),
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(140.0))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .items_center()
-                                                        .gap(px(3.0))
-                                                        .child(
-                                                            div()
-                                                                .text_center()
-                                                                .text_size(px(10.5))
-                                                                .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(color(BRAND_PEACH))
-                                                                .child("#1 MOST PLAYED"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .text_center()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_ellipsis()
-                                                                .text_size(px(13.0))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(color(TEXT_ON_BRAND))
-                                                                .child(tt.title.clone()),
-                                                        ),
+                                                        .text_size(px(14.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(ink)
+                                                        .child(label),
+                                                )
+                                        },
+                                    ))),
+                            )
+                            .when_some(w.top_tracks.first(), |d, t| {
+                                let query = t.title.clone();
+                                d.child(
+                                    div()
+                                        .id("wrapped-top-track")
+                                        .absolute()
+                                        .right(px(32.0))
+                                        .bottom(px(32.0))
+                                        .w(px(270.0))
+                                        .p(px(10.0))
+                                        .rounded(px(12.0))
+                                        .bg(color(BG_WHITE))
+                                        .shadow(vec![make_shadow(0x3C1405, 0.28, 12.0, 32.0)])
+                                        .hover(|s| s.bg(color(BG_ALABASTER)))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.navigate(Page::Search, cx);
+                                            this.run_search_query(query.clone(), cx);
+                                        }))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(14.0))
+                                        .child(self.render_cover(t.cover_url.as_deref(), 68.0, 8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .text_size(px(16.0))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child(t.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .text_color(color(TEXT_SECONDARY))
+                                                        .child("Your most played track"),
                                                 ),
-                                        )
-                                    }),
-                            ),
+                                        ),
+                                )
+                            }),
                     )
-                    // 2-Column Editorial Breakdown: Top Artists + Top Tracks
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .flex_row()
-                            .gap(px(24.0))
-                            // Left: Top Artists Podium & Visual Share Bars
+                            .items_start()
+                            .gap(px(44.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .p(px(24.0))
-                                    .rounded(px(22.0))
-                                    .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
                                     .gap(px(18.0))
-                                    .child(self.render_section_heading("Top", "Artists"))
-                                    .child(if w.top_artists.is_empty() {
+                                    .child(self.render_section_heading("Top", "artists"))
+                                    .when(w.top_artists.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .text_color(color(TEXT_MUTED))
+                                                .child("Play tracks to populate your top artists."),
+                                        )
+                                    })
+                                    .children(w.top_artists.iter().take(7).enumerate().map(|(i, a)| {
+                                        let name = a.name.clone();
                                         div()
-                                            .text_size(px(13.5))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Play tracks to populate your top artists.")
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(15.0))
-                                            .children(w.top_artists.iter().take(7).enumerate().map(
-                                                |(i, a)| {
-                                                    let ratio = (a.plays as f32
-                                                        / max_artist_plays as f32)
-                                                        .clamp(0.08, 1.0);
-                                                    let share = ((a.plays as f32
-                                                        / total_artist_plays as f32)
-                                                        * 100.0)
-                                                        .round()
-                                                        as u32;
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(14.0))
-                                                        .child(
-                                                            div()
-                                                                .w(px(28.0))
-                                                                .flex_shrink_0()
-                                                                .font_family(FONT_DISPLAY)
-                                                                .text_size(px(18.0))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::EXTRA_BOLD,
-                                                                )
-                                                                .text_color(if i == 0 {
-                                                                    color(BRAND_PRIMARY)
-                                                                } else {
-                                                                    color(0xC2C2CE)
-                                                                })
-                                                                .child(format!("{:02}", i + 1)),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap(px(6.0))
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_row()
-                                                                        .justify_between()
-                                                                        .items_baseline()
-                                                                        .child(
-                                                                            div()
-                                                                                .whitespace_nowrap()
-                                                                                .overflow_hidden()
-                                                                                .text_ellipsis()
-                                                                                .text_size(px(14.0))
-                                                                                .font_weight(
-                                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                                )
-                                                                                .text_color(color(
-                                                                                    TEXT_PRIMARY,
-                                                                                ))
-                                                                                .child(
-                                                                                    a.name.clone(),
-                                                                                ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .flex_shrink_0()
-                                                                                .text_size(px(12.0))
-                                                                                .text_color(color(
-                                                                                    TEXT_MUTED,
-                                                                                ))
-                                                                                .child(format!(
-                                                                                    "{} plays • {}%",
-                                                                                    a.plays, share
-                                                                                )),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .h(px(7.0))
-                                                                        .w_full()
-                                                                        .rounded_full()
-                                                                        .bg(color(0xE8E8F0))
-                                                                        .overflow_hidden()
-                                                                        .child(
-                                                                            div()
-                                                                                .h_full()
-                                                                                .w(gpui::relative(
-                                                                                    ratio,
-                                                                                ))
-                                                                                .rounded_full()
-                                                                                .bg(if i == 0 {
-                                                                                    linear_gradient(
-                                                                                        90.0,
-                                                                                        linear_color_stop(
-                                                                                            color(BRAND_PRIMARY),
-                                                                                            0.0,
-                                                                                        ),
-                                                                                        linear_color_stop(
-                                                                                            color(0xF69B75),
-                                                                                            1.0,
-                                                                                        ),
-                                                                                    )
-                                                                                } else {
-                                                                                    linear_gradient(
-                                                                                        90.0,
-                                                                                        linear_color_stop(
-                                                                                            color(0x2B2B33),
-                                                                                            0.0,
-                                                                                        ),
-                                                                                        linear_color_stop(
-                                                                                            color(0x4A4A58),
-                                                                                            1.0,
-                                                                                        ),
-                                                                                    )
-                                                                                }),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                },
+                                            .id(ElementId::Name(format!("wrap-art-{i}").into()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                this.open_artist_by_name(name.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_baseline()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(15.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(color(TEXT_PRIMARY))
+                                                            .hover(|s| s.text_color(color(ACCENT_INK)))
+                                                            .child(a.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(13.0))
+                                                            .text_color(color(TEXT_MUTED))
+                                                            .child(format!("{} {}", a.plays, plural(a.plays, "play"))),
+                                                    ),
+                                            )
+                                            .child(self.render_thread(
+                                                (a.plays as f32 / max_plays).clamp(0.05, 1.0),
+                                                false,
+                                                4.0,
+                                                color(BRAND_PRIMARY),
+                                                None,
                                             ))
-                                            .into_any_element()
-                                    }),
+                                    })),
                             )
-                            // Right: Top Tracks Ranked Showcase (Click to Search/Play!)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .p(px(24.0))
-                                    .rounded(px(22.0))
-                                    .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(16.0))
-                                    .child(self.render_section_heading("Top", "Tracks"))
-                                    .child(if w.top_tracks.is_empty() {
-                                        div()
-                                            .text_size(px(13.5))
-                                            .text_color(color(TEXT_MUTED))
-                                            .child("Your most played tracks will appear here.")
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .children(w.top_tracks.iter().take(7).enumerate().map(
-                                                |(i, t)| {
-                                                    let t_title = t.title.clone();
-                                                    let cov = t.cover_url.clone();
+                                    .gap(px(12.0))
+                                    .child(self.render_section_heading("Top", "tracks"))
+                                    .when(w.top_tracks.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .text_color(color(TEXT_MUTED))
+                                                .child("Your most played tracks will appear here."),
+                                        )
+                                    })
+                                    .child(div().mx(px(-10.0)).flex().flex_col().children(
+                                        w.top_tracks.iter().take(7).enumerate().map(|(i, t)| {
+                                            let query = t.title.clone();
+                                            div()
+                                                .id(ElementId::Name(format!("wrap-trk-{i}").into()))
+                                                .h(px(62.0))
+                                                .px(px(10.0))
+                                                .rounded(px(10.0))
+                                                .hover(|s| s.bg(color(BG_ALABASTER)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(14.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                    this.navigate(Page::Search, cx);
+                                                    this.run_search_query(query.clone(), cx);
+                                                }))
+                                                .child(self.render_cover(t.cover_url.as_deref(), 46.0, 8.0))
+                                                .child(
                                                     div()
-                                                        .id(ElementId::Name(
-                                                            format!("wrap-trk-{i}").into(),
-                                                        ))
-                                                        .h(px(58.0))
-                                                        .px(px(10.0))
-                                                        .rounded(px(13.0))
-                                                        .hover(|s| s.bg(color(BG_WHITE)))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(12.0))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _ev, _win, cx| {
-                                                                this.navigate(Page::Search, cx);
-                                                                this.run_search_query(
-                                                                    t_title.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .w(px(24.0))
-                                                                .flex_shrink_0()
-                                                                .font_family(FONT_DISPLAY)
-                                                                .text_size(px(16.0))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::EXTRA_BOLD,
-                                                                )
-                                                                .text_color(if i == 0 {
-                                                                    color(BRAND_PRIMARY)
-                                                                } else {
-                                                                    color(0xC2C2CE)
-                                                                })
-                                                                .child(format!("{:02}", i + 1)),
-                                                        )
-                                                        .child(self.render_cover(
-                                                            cov.as_deref(),
-                                                            44.0,
-                                                            10.0,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_ellipsis()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(color(TEXT_PRIMARY))
-                                                                .child(t.title.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .px(px(10.0))
-                                                                .py(px(4.0))
-                                                                .rounded_full()
-                                                                .bg(color(BG_WHITE))
-                                                                .border_1()
-                                                                .border_color(color(BORDER_SUBTLE))
-                                                                .flex_shrink_0()
-                                                                .text_size(px(11.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(color(TEXT_SECONDARY))
-                                                                .child(format!("{}×", t.plays)),
-                                                        )
-                                                },
-                                            ))
-                                            .into_any_element()
-                                    }),
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .text_size(px(14.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child(t.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(13.0))
+                                                        .text_color(color(TEXT_MUTED))
+                                                        .child(format!("{} {}", t.plays, plural(t.plays, "play"))),
+                                                )
+                                        }),
+                                    )),
                             ),
                     )
-                    .into_any_element()
+                .into_any_element()
             } else {
                 div()
                     .py(px(48.0))
@@ -606,7 +384,6 @@ impl HomeView {
     // ─── Page 8: Fully Spring-Animated Settings Studio ──────────────────────────
 
     pub(super) fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pad_x = self.page_pad_x();
         let email = self
             .user
             .email
@@ -618,12 +395,12 @@ impl HomeView {
             .position(|(v, _)| *v == self.settings_audio_quality.as_str())
             .unwrap_or(2);
         let sections: [(SettingsSection, &str, &str); 4] = [
-            (SettingsSection::Account, "Account", "icons/user.svg"),
+            (SettingsSection::Account, "Profile", "icons/user.svg"),
             (SettingsSection::Appearance, "Appearance", "icons/sparkles.svg"),
             (SettingsSection::Playback, "Playback", "icons/sliders.svg"),
             (
                 SettingsSection::Integrations,
-                "Integrations",
+                "Connections",
                 "icons/youtube.svg",
             ),
         ];
@@ -631,35 +408,21 @@ impl HomeView {
         let set_rev = self.settings_anim_rev;
 
         div()
-            .w_full()
-            .px(px(pad_x))
-            .py(px(28.0))
+            .size_full()
             .flex()
             .flex_row()
-            .items_start()
-            .gap(px(28.0))
             // Left Sidebar with Spring-Gliding Active Pill
             .child(
                 div()
-                    .w(px(236.0))
+                    .w(px(232.0))
+                    .h_full()
                     .flex_shrink_0()
-                    .p(px(12.0))
-                    .rounded(px(20.0))
-                    .bg(color(BG_ALABASTER))
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
+                    .p(px(14.0))
+                    .rounded_l(px(16.0))
+                    .bg(color(if crate::theme::is_dark_mode() { crate::theme::BG_FRAME } else { BG_SUBTLE }))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(color(TEXT_MUTED))
-                            .child("SETTINGS"),
-                    )
+                    .justify_between()
                     .child(
                         div()
                             .relative()
@@ -674,8 +437,8 @@ impl HomeView {
                                     .right_0()
                                     .top(px(0.0))
                                     .h(px(38.0))
-                                    .rounded(px(11.0))
-                                    .bg(color(BG_WHITE))
+                                    .rounded(px(10.0))
+                                    .bg(raised())
                                     .shadow(vec![make_shadow(0x111114, 0.07, 2.0, 6.0)])
                                     .with_spring(
                                         "settings-sidebar-pill",
@@ -691,7 +454,7 @@ impl HomeView {
                                     .relative()
                                     .h(px(38.0))
                                     .px(px(11.0))
-                                    .rounded(px(11.0))
+                                    .rounded(px(10.0))
                                     .hover(|s| {
                                         if active {
                                             s
@@ -736,10 +499,6 @@ impl HomeView {
                     )
                     .child(
                         div()
-                            .mt(px(10.0))
-                            .pt(px(12.0))
-                            .border_t_1()
-                            .border_color(color(BORDER_SUBTLE))
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
@@ -785,9 +544,12 @@ impl HomeView {
             // Right Section Panel with Smooth Entrance Animation on Every Tab Click!
             .child(
                 div()
+                    .id("settings-body")
                     .flex_1()
                     .min_w_0()
-                    .max_w(px(860.0))
+                    .h_full()
+                    .overflow_y_scroll()
+                    .p(px(28.0))
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
@@ -799,18 +561,29 @@ impl HomeView {
                             .child(
                                 div()
                                     .font_family(FONT_DISPLAY)
-                                    .text_size(px(26.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_size(px(30.0))
+.line_height(px(36.0))
+.font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(color(TEXT_PRIMARY))
-                                    .child("Account"),
+                                    .child("Profile"),
                             )
                             .child(
                                 div()
+.relative()
+.h(px(96.0))
+.w_full()
+.child(
+img(woven("wrapped", 672.0, 96.0, Tint::Over(current_accent_rgb())))
+.size_full()
+.rounded(px(12.0))
+.object_fit(ObjectFit::Cover),
+),
+)
+.child(
+div()
                                     .p(px(22.0))
-                                    .rounded(px(18.0))
+                                    .rounded(px(14.0))
                                     .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
                                     .gap(px(16.0))
@@ -838,7 +611,7 @@ impl HomeView {
                                                                     this.pick_and_upload_avatar(cx);
                                                                 },
                                                             ))
-                                                            .child(self.render_user_avatar(60.0)),
+                                                            .child(self.render_user_avatar(84.0)),
                                                     )
                                                     .child(
                                                         div()
@@ -851,7 +624,8 @@ impl HomeView {
                                                                     .whitespace_nowrap()
                                                                     .overflow_hidden()
                                                                     .text_ellipsis()
-                                                                    .text_size(px(17.0))
+                                                                    .text_size(px(22.0))
+.font_family(FONT_DISPLAY)
                                                                     .font_weight(
                                                                         gpui::FontWeight::BOLD,
                                                                     )
@@ -1037,8 +811,6 @@ impl HomeView {
                                     .p(px(18.0))
                                     .rounded(px(16.0))
                                     .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.0))
@@ -1111,8 +883,9 @@ impl HomeView {
                                         .child(
                                             div()
                                                 .font_family(FONT_DISPLAY)
-                                                .text_size(px(26.0))
-                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_size(px(30.0))
+.line_height(px(36.0))
+.font_weight(gpui::FontWeight::EXTRA_BOLD)
                                                 .text_color(color(TEXT_PRIMARY))
                                                 .child("Appearance"),
                                         )
@@ -1127,10 +900,8 @@ impl HomeView {
                                 .child(
                                     div()
                                         .p(px(22.0))
-                                        .rounded(px(18.0))
+                                        .rounded(px(14.0))
                                         .bg(color(BG_ALABASTER))
-                                        .border_1()
-                                        .border_color(color(BORDER_SUBTLE))
                                         .flex()
                                         .flex_col()
                                         .gap(px(14.0))
@@ -1158,133 +929,78 @@ impl HomeView {
                                                 .flex()
                                                 .flex_row()
                                                 .gap(px(14.0))
-                                                .children([
-                                                    (false, "Light", "Pure white studio canvas", 0xFFFFFFu32, 0xF1F1F5u32, 0x111114u32),
-                                                    (true, "Dark", "Deep midnight obsidian", 0x0E0E13u32, 0x1D1D27u32, 0xF5F5FAu32),
-                                                ].into_iter().map(|(dark_opt, title, sub, bg_hex, card_hex, fg_hex)| {
-                                                    let selected = is_dark == dark_opt;
-                                                    div()
-                                                        .id(ElementId::Name(format!("theme-opt-{title}").into()))
-                                                        .flex_1()
-                                                        .p(px(14.0))
-                                                        .rounded(px(16.0))
-                                                        .bg(color(BG_WHITE))
-                                                        .border_2()
-                                                        .border_color(if selected {
-                                                            color(BRAND_PRIMARY)
-                                                        } else {
-                                                            color(BORDER_SUBTLE)
-                                                        })
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                            this.set_dark_mode(dark_opt, cx);
-                                                        }))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(12.0))
-                                                        // Mini visual mockup preview
-                                                        .child(
-                                                            div()
-                                                                .h(px(74.0))
-                                                                .w_full()
-                                                                .rounded(px(11.0))
-                                                                .bg(crate::theme::raw_color(bg_hex))
-                                                                .border_1()
-                                                                .border_color(color(BORDER_DEFAULT))
-                                                                .p(px(10.0))
-                                                                .flex()
-                                                                .flex_col()
-                                                                .justify_between()
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_row()
-                                                                        .items_center()
-                                                                        .justify_between()
-                                                                        .child(
-                                                                            div()
-                                                                                .w(px(58.0))
-                                                                                .h(px(8.0))
-                                                                                .rounded_full()
-                                                                                .bg(crate::theme::raw_color(fg_hex))
-                                                                                .opacity(0.85),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .w(px(22.0))
-                                                                                .h(px(8.0))
-                                                                                .rounded_full()
-                                                                                .bg(color(BRAND_PRIMARY)),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_row()
-                                                                        .gap(px(6.0))
-                                                                        .children((0..3).map(|_| {
-                                                                            div()
-                                                                                .flex_1()
-                                                                                .h(px(28.0))
-                                                                                .rounded(px(7.0))
-                                                                                .bg(crate::theme::raw_color(card_hex))
-                                                                        })),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .gap(px(2.0))
-                                                                        .child(
-                                                                            div()
-                                                                                .text_size(px(14.0))
-                                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                .text_color(color(TEXT_PRIMARY))
-                                                                                .child(title),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .text_size(px(11.5))
-                                                                                .text_color(color(TEXT_MUTED))
-                                                                                .child(sub),
-                                                                        ),
-                                                                )
-                                                                .when(selected, |d| {
-                                                                    d.child(
+                                                .children(
+                                                [(false, "Light", 0xE9E9ECu32, 0xFFFFFFu32, 0x111114u32), (true, "Dark", 0x0E0E13, 0x17171D, 0xF5F5FA)]
+                                                    .into_iter()
+                                                    .map(|(dark_opt, title, frame, panel, ink)| {
+                                                        let bar = |w: f32, c: u32| div().w(px(w)).h(px(9.0)).rounded(px(3.0)).bg(raw_color(c));
+                                                        div()
+                                                            .id(ElementId::Name(format!("theme-opt-{title}").into()))
+                                                            .flex_1()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                                this.set_dark_mode(dark_opt, cx);
+                                                            }))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .p(px(3.0))
+                                                                    .rounded(px(14.0))
+                                                                    .border_2()
+                                                                    .border_color(if is_dark == dark_opt {
+                                                                        color(BRAND_PRIMARY)
+                                                                    } else {
+                                                                        color_alpha(0x00000000)
+                                                                    })
+                                                                    .child(
                                                                         div()
-                                                                            .size(px(22.0))
-                                                                            .rounded_full()
-                                                                            .bg(color(BRAND_PRIMARY))
-                                                                            .flex()
-                                                                            .items_center()
-                                                                            .justify_center()
+                                                                            .h(px(148.0))
+                                                                            .p(px(9.0))
+                                                                            .pl(px(34.0))
+                                                                            .rounded(px(10.0))
+                                                                            .bg(raw_color(frame))
                                                                             .child(
-                                                                                svg()
-                                                                                    .path("icons/check.svg")
-                                                                                    .size(px(12.0))
-                                                                                    .text_color(color(TEXT_ON_BRAND)),
+                                                                                div()
+                                                                                    .size_full()
+                                                                                    .p(px(12.0))
+                                                                                    .rounded(px(8.0))
+                                                                                    .bg(raw_color(panel))
+                                                                                    .flex()
+                                                                                    .flex_col()
+                                                                                    .gap(px(5.0))
+                                                                                    .child(bar(84.0, ink))
+                                                                                    .child(bar(62.0, active_accent))
+                                                                                    .child(
+                                                                                        div().mt(px(10.0)).flex().flex_row().gap(px(6.0)).children(
+                                                                                            ["mix1", "mix2", "mix3", "mix4"].map(|m| {
+                                                                                                img(woven(m, 38.0, 38.0, Tint::None))
+                                                                                                    .size(px(38.0))
+                                                                                                    .rounded(px(5.0))
+                                                                                            }),
+                                                                                        ),
+                                                                                    ),
                                                                             ),
-                                                                    )
-                                                                }),
-                                                        )
-                                                })),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.5))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .child(title),
+                                                            )
+                                                    }),
+                                            ),
                                         ),
                                 )
                                 // Accent Color Card
                                 .child(
                                     div()
                                         .p(px(22.0))
-                                        .rounded(px(18.0))
+                                        .rounded(px(14.0))
                                         .bg(color(BG_ALABASTER))
-                                        .border_1()
-                                        .border_color(color(BORDER_SUBTLE))
                                         .flex()
                                         .flex_col()
                                         .gap(px(16.0))
@@ -1321,8 +1037,14 @@ impl HomeView {
                                                         .bg(color(BRAND_TINT))
                                                         .text_size(px(11.5))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(color(BRAND_PRIMARY))
-                                                        .child(format!("#{:06X}", active_accent)),
+                                                        .text_color(color(crate::theme::ACCENT_INK))
+                                                        .child(
+                                                    crate::theme::ACCENT_PRESETS
+                                                        .iter()
+                                                        .find(|(_, hex)| *hex == active_accent)
+                                                        .map(|(name, _)| *name)
+                                                        .unwrap_or("Custom"),
+                                                ),
                                                 ),
                                         )
                                         .child(
@@ -1331,57 +1053,36 @@ impl HomeView {
                                                 .flex_row()
                                                 .flex_wrap()
                                                 .gap(px(10.0))
-                                                .children(crate::theme::ACCENT_PRESETS.into_iter().map(|(name, hex)| {
-                                                    let selected = active_accent == hex;
+                                                .children(crate::theme::ACCENT_PRESETS.into_iter().map(|(_, hex)| {
+                                            let selected = active_accent == hex;
+                                            div()
+                                                .id(ElementId::Name(format!("accent-{hex:06X}").into()))
+                                                .p(px(3.0))
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(if selected { raw_color(hex) } else { color_alpha(0x00000000) })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                    this.set_accent_rgb(hex, cx);
+                                                }))
+                                                .child(
                                                     div()
-                                                        .id(ElementId::Name(format!("accent-{hex:06X}").into()))
-                                                        .px(px(12.0))
-                                                        .py(px(9.0))
-                                                        .rounded(px(13.0))
-                                                        .bg(color(BG_WHITE))
-                                                        .border_2()
-                                                        .border_color(if selected {
-                                                            crate::theme::raw_color(hex)
-                                                        } else {
-                                                            color(BORDER_SUBTLE)
-                                                        })
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                            this.set_accent_rgb(hex, cx);
-                                                        }))
+                                                        .size(px(38.0))
+                                                        .rounded_full()
+                                                        .bg(raw_color(hex))
                                                         .flex()
-                                                        .flex_row()
                                                         .items_center()
-                                                        .gap(px(9.0))
-                                                        .child(
-                                                            div()
-                                                                .size(px(20.0))
-                                                                .rounded_full()
-                                                                .bg(crate::theme::raw_color(hex))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .when(selected, |d| {
-                                                                    d.child(
-                                                                        svg()
-                                                                            .path("icons/check.svg")
-                                                                            .size(px(11.0))
-                                                                            .text_color(color(TEXT_ON_BRAND)),
-                                                                    )
-                                                                }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.5))
-                                                                .font_weight(if selected {
-                                                                    gpui::FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    gpui::FontWeight::MEDIUM
-                                                                })
-                                                                .text_color(color(TEXT_PRIMARY))
-                                                                .child(name),
-                                                        )
-                                                })),
+                                                        .justify_center()
+                                                        .when(selected, |d| {
+                                                            d.child(
+                                                                svg()
+                                                                    .path("icons/check.svg")
+                                                                    .size(px(15.0))
+                                                                    .text_color(raw_color(on_accent_for(hex))),
+                                                            )
+                                                        }),
+                                                )
+                                        })),
                                         ),
                                 )
                                 .into_any_element()
@@ -1394,18 +1095,17 @@ impl HomeView {
                             .child(
                                 div()
                                     .font_family(FONT_DISPLAY)
-                                    .text_size(px(26.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_size(px(30.0))
+.line_height(px(36.0))
+.font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(color(TEXT_PRIMARY))
                                     .child("Playback"),
                             )
                             .child(
                                 div()
                                     .p(px(22.0))
-                                    .rounded(px(18.0))
+                                    .rounded(px(14.0))
                                     .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
                                     .gap(px(18.0))
@@ -1439,7 +1139,7 @@ impl HomeView {
                                                     .relative()
                                                     .h(px(36.0))
                                                     .p(px(3.0))
-                                                    .rounded(px(11.0))
+                                                    .rounded(px(10.0))
                                                     .bg(color(BG_SUBTLE))
                                                     .flex()
                                                     .flex_row()
@@ -1535,18 +1235,17 @@ impl HomeView {
                             .child(
                                 div()
                                     .font_family(FONT_DISPLAY)
-                                    .text_size(px(26.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_size(px(30.0))
+.line_height(px(36.0))
+.font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(color(TEXT_PRIMARY))
-                                    .child("Integrations"),
+                                    .child("Connections"),
                             )
                             .child(
                                 div()
                                     .p(px(22.0))
-                                    .rounded(px(18.0))
+                                    .rounded(px(14.0))
                                     .bg(color(BG_ALABASTER))
-                                    .border_1()
-                                    .border_color(color(BORDER_SUBTLE))
                                     .flex()
                                     .flex_col()
                                     .gap(px(14.0))
@@ -1566,7 +1265,7 @@ impl HomeView {
                                                     .child(
                                                         div()
                                                             .size(px(40.0))
-                                                            .rounded(px(11.0))
+                                                            .rounded(px(10.0))
                                                             .bg(color(0xFEE2E2))
                                                             .flex()
                                                             .items_center()
@@ -1661,7 +1360,7 @@ impl HomeView {
                                                             div()
                                                                 .text_size(px(22.0))
                                                                 .font_weight(gpui::FontWeight::BOLD)
-                                                                .text_color(color(BRAND_PRIMARY))
+                                                                .text_color(color(crate::theme::ACCENT_INK))
                                                                 .child(ch.user_code.clone()),
                                                         ),
                                                 )
@@ -1689,7 +1388,7 @@ impl HomeView {
                         Animation::new(Duration::from_millis(190)),
                         |el, delta| {
                             let ease = 1.0 - (1.0 - delta).powi(3);
-                            el.opacity(ease).pt(px((1.0 - ease) * 8.0))
+                            el.opacity(ease).pt(px(28.0 + (1.0 - ease) * 8.0))
                         },
                     ),
             )

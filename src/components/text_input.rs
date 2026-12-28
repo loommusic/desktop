@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::theme::{
     BG_ALABASTER, BG_WHITE, BORDER_DEFAULT, BORDER_STRONG, BRAND_PEACH, BRAND_PRIMARY, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, color, lerp_rgb, make_inset_shadow, make_shadow,
+    TEXT_PRIMARY, TEXT_SECONDARY, color, lerp_rgb, make_inset_shadow, make_shadow, color_alpha,
 };
 
 pub enum TextInputEvent {
@@ -32,6 +32,7 @@ pub struct TextInput {
     hovered: bool,
     eye_hovered: bool,
     focus_handle: FocusHandle,
+    bare: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -65,7 +66,18 @@ impl TextInput {
             hovered: false,
             eye_hovered: false,
             focus_handle: cx.focus_handle(),
+            bare: false,
         }
+    }
+
+    /// No box of its own: the parent draws the field around it.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
     }
 
     pub fn value(&self) -> &str {
@@ -357,6 +369,7 @@ impl TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let bare = self.bare;
         let masked = self.is_password && !self.reveal_password;
         let display_chars: Vec<char> = if masked {
             vec!['•'; self.char_len()]
@@ -421,10 +434,10 @@ impl Render for TextInput {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
                     .on_mouse_move(cx.listener(Self::handle_mouse_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-                    .h(px(44.0))
+                    .h(px(if bare { 36.0 } else { 44.0 }))
                     .w_full()
-                    .px(px(14.0))
-                    .rounded(px(13.0))
+                    .px(px(if bare { 0.0 } else { 14.0 }))
+                    .rounded(px(10.0))
                     .border_1()
                     .flex()
                     .flex_row()
@@ -631,7 +644,10 @@ impl Render for TextInput {
                     .with_spring(
                         spring_id,
                         SpringAnimation::new(SpringConfig::new(420.0, 30.0, 1.0)).to(field_target),
-                        |el, v| {
+                        move |el, v| {
+                            if bare {
+                                return el.border_color(color_alpha(0x00000000));
+                            }
                             let t = v.clamp(0.0, 1.0);
                             let bg = lerp_rgb(BG_ALABASTER, BG_WHITE, t);
                             let bd = if t <= 0.45 {

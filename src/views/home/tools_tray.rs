@@ -105,16 +105,14 @@ impl HomeView {
                 div()
                     .id("tools-tray-card")
                     .absolute()
-                    .bottom(px(94.0))
-                    .right(px(24.0))
+                    .bottom(px(112.0))
+                    .right(px(20.0))
                     .w(px(tray_w))
                     .p(px(14.0))
-                    .rounded(px(22.0))
+                    .rounded(px(14.0))
                     // Distinct cool studio-alabaster shell + crisp border + deep elevation shadow
                     // so it pops unmistakably off the pure-white app canvas!
-                    .bg(color(0xF1F2F7))
-                    .border_1()
-                    .border_color(color(0xD4D6E2))
+                    .bg(color(BG_ALABASTER))
                     .shadow(vec![
                         make_shadow(0x111114, 0.22, 16.0, 42.0),
                         make_shadow(0x111114, 0.08, 3.0, 10.0),
@@ -170,7 +168,7 @@ impl HomeView {
                                                 .w_full()
                                                 .h(px(46.0))
                                                 .px(px(10.0))
-                                                .rounded(px(13.0))
+                                                .rounded(px(10.0))
                                                 .bg(color(BG_WHITE))
                                                 .border_1()
                                                 .border_color(if has_fx {
@@ -266,7 +264,7 @@ impl HomeView {
                                                 .w_full()
                                                 .h(px(46.0))
                                                 .px(px(10.0))
-                                                .rounded(px(13.0))
+                                                .rounded(px(10.0))
                                                 .bg(color(BG_WHITE))
                                                 .border_1()
                                                 .border_color(if eq_on {
@@ -368,7 +366,7 @@ impl HomeView {
                                                 .w_full()
                                                 .h(px(46.0))
                                                 .px(px(10.0))
-                                                .rounded(px(13.0))
+                                                .rounded(px(10.0))
                                                 .bg(color(BG_WHITE))
                                                 .border_1()
                                                 .border_color(if vis_on {
@@ -474,7 +472,7 @@ impl HomeView {
                                                 .w_full()
                                                 .h(px(46.0))
                                                 .px(px(10.0))
-                                                .rounded(px(13.0))
+                                                .rounded(px(10.0))
                                                 .bg(color(BG_WHITE))
                                                 .border_1()
                                                 .border_color(if slp_on {
@@ -637,7 +635,7 @@ impl HomeView {
                                                         .hover(|s| s.bg(color(0xFDE0D2)))
                                                         .text_size(px(11.5))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(color(BRAND_PRIMARY))
+                                                        .text_color(color(crate::theme::ACCENT_INK))
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(
                                                             |this, _ev, _win, cx| {
@@ -2527,7 +2525,7 @@ impl HomeView {
                                                 .w_full()
                                                 .h(px(38.0))
                                                 .px(px(12.0))
-                                                .rounded(px(11.0))
+                                                .rounded(px(10.0))
                                                 .bg(if eot {
                                                     color(BRAND_PRIMARY)
                                                 } else {
@@ -2583,7 +2581,7 @@ impl HomeView {
                         |el, delta| {
                             let ease = 1.0 - (1.0 - delta).powi(3);
                             el.opacity(ease)
-                                .bottom(px(94.0 - (1.0 - ease) * 18.0))
+                                .bottom(px(112.0 - (1.0 - ease) * 18.0))
                         },
                     ),
             )

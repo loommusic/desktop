@@ -1,8 +1,8 @@
 use gpui::{
     Animation, AnimationExt, AppContext, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, SharedString,
-    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, StyledImage, Transformation,
-    Window, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder, px, radians,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    SpringAnimation, SpringConfig, StatefulInteractiveElement, Styled, Transformation,
+    Window, div, img, prelude::FluentBuilder, px, radians,
     size, svg,
 };
 use std::f32::consts::TAU;
@@ -12,7 +12,7 @@ use crate::api::{self, UserProfile};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::theme::{
     BG_SUBTLE, BG_WHITE, BORDER_SUBTLE, BRAND_HOVER, BRAND_PRIMARY, BRAND_TINT, DANGER, DANGER_BG,
-    DANGER_BORDER, DISCORD_BG, TEXT_MUTED, TEXT_ON_BRAND, TEXT_PRIMARY, TEXT_SECONDARY, color,
+    DANGER_BORDER, DISCORD_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, color,
     color_alpha, lerp_rgb, make_inset_shadow, make_shadow,
 };
 
@@ -317,7 +317,7 @@ impl AuthView {
                         let h = 6.0 + wave * 18.0 * center_weight;
                         let alpha = 0.32 + wave * 0.58;
                         let a_byte = (alpha.clamp(0.0, 1.0) * 255.0) as u32;
-                        el.h(px(h)).bg(color_alpha(0xFFFFFF00 | a_byte))
+                        el.h(px(h)).bg(color_alpha(0x2A0F0400 | a_byte))
                     },
                 )
         });
@@ -327,14 +327,17 @@ impl AuthView {
             .w_full()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(18.0))
+            .items_start()
+            .justify_end()
+            .pb(px(26.0))
+            .gap(px(14.0))
             .child(
                 // Pure sculptural animated Loom logo — no rings, no circles around it
                 div()
                     .relative()
-                    .size(px(210.0))
+                    .size(px(150.0))
+                    // The icon file has blank margins: line its stroke up with the text below.
+                    .ml(px(-29.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -343,8 +346,8 @@ impl AuthView {
                         svg()
                             .path("icons/loom-white.svg")
                             .absolute()
-                            .size(px(186.0))
-                            .text_color(color(TEXT_ON_BRAND))
+                            .size(px(132.0))
+                            .text_color(color(crate::theme::ON_ACCENT))
                             .with_animation(
                                 "loom-logo-echo",
                                 Animation::new(Duration::from_millis(4800)).repeat(),
@@ -368,8 +371,8 @@ impl AuthView {
                         svg()
                             .path("icons/loom-top-white.svg")
                             .absolute()
-                            .size(px(186.0))
-                            .text_color(color(TEXT_ON_BRAND))
+                            .size(px(132.0))
+                            .text_color(color(crate::theme::ON_ACCENT))
                             .with_animation(
                                 "loom-logo-top",
                                 Animation::new(Duration::from_millis(4800)).repeat(),
@@ -392,8 +395,8 @@ impl AuthView {
                         svg()
                             .path("icons/loom-bottom-white.svg")
                             .absolute()
-                            .size(px(186.0))
-                            .text_color(color(TEXT_ON_BRAND))
+                            .size(px(132.0))
+                            .text_color(color(crate::theme::ON_ACCENT))
                             .with_animation(
                                 "loom-logo-bottom",
                                 Animation::new(Duration::from_millis(4800)).repeat(),
@@ -431,10 +434,27 @@ impl AuthView {
             .h_full()
             .overflow_hidden()
             .bg(color(BRAND_PRIMARY))
+            // Plain weave (the left part of the Wrapped artwork), with cream threads dissolving into it.
+            .children([0.0, 496.0, 992.0, 1488.0].map(|top| {
+                img(crate::art::woven(
+                    "wrapped",
+                    1240.0,
+                    496.0,
+                    crate::art::Tint::Over(crate::theme::current_accent_rgb()),
+                ))
+                .absolute()
+                .left_0()
+                .top(px(top))
+                .w(px(1240.0))
+                .h(px(496.0))
+            }))
             .child(
-                img("images/gradient.jpeg")
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
+                img(crate::art::woven("band", 1500.0, 420.0, crate::art::Tint::Thread([0xFFF1E2; 4])))
+                    .absolute()
+                    .left(px(-420.0))
+                    .top_0()
+                    .w(px(1500.0))
+                    .h(px(420.0)),
             )
             .child(
                 // Full-bleed editorial overlay content
@@ -445,15 +465,6 @@ impl AuthView {
                     .flex()
                     .flex_col()
                     .justify_between()
-                    .child(
-                        // Clean, bare white wordmark
-                        div()
-                            .text_size(px(24.0))
-                            .line_height(px(26.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(color(TEXT_ON_BRAND))
-                            .child("Loom"),
-                    )
                     .child(Self::render_animated_logo())
                     .child(
                         // Bottom editorial headline & subtitle
@@ -463,17 +474,18 @@ impl AuthView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(28.0))
-                                    .line_height(px(34.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(color(TEXT_ON_BRAND))
+                                    .font_family(crate::theme::FONT_DISPLAY)
+                                    .text_size(px(46.0))
+                                    .line_height(px(46.0))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(color(crate::theme::ON_ACCENT))
                                     .child("Music, woven together."),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(px(15.0))
                                     .line_height(px(20.0))
-                                    .text_color(color_alpha(0xFFFFFFDC))
+                                    .text_color(color(crate::theme::ON_ACCENT))
                                     .child("Multi-source streaming, syllable-synced lyrics, and effortless playback across every device."),
                             ),
                     ),
@@ -504,7 +516,7 @@ impl AuthView {
                             .h(px(46.0))
                             .w(px(372.0))
                             .p(px(4.0))
-                            .rounded(px(17.0))
+                            .rounded(px(10.0))
                             .bg(color(BG_SUBTLE))
                             .shadow(vec![make_inset_shadow(0x181512, 0.05, 1.5, 3.0)])
                             .flex()
@@ -517,12 +529,8 @@ impl AuthView {
                                     .top(px(4.0))
                                     .h(px(38.0))
                                     .w(px(180.0))
-                                    .rounded(px(14.0))
-                                    .bg(linear_gradient(
-                                        180.0,
-                                        linear_color_stop(color(0xFFFFFF), 0.0),
-                                        linear_color_stop(color(0xF7F4F0), 1.0),
-                                    ))
+                                    .rounded(px(10.0))
+                                    .bg(color(BG_WHITE))
                                     .border_1()
                                     .border_color(color(BORDER_SUBTLE))
                                     .shadow(vec![
@@ -604,8 +612,10 @@ impl AuthView {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_size(px(24.0))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_family(crate::theme::FONT_DISPLAY)
+                                        .text_size(px(40.0))
+                                        .line_height(px(44.0))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
                                         .text_color(color(TEXT_PRIMARY))
                                         .child(if is_signin {
                                             "Welcome back"
@@ -655,7 +665,7 @@ impl AuthView {
                                             .id("oauth-google")
                                             .flex_1()
                                             .h(px(46.0))
-                                            .rounded(px(16.0))
+                                            .rounded(px(10.0))
                                             .border_1()
                                             .cursor_pointer()
                                             .flex()
@@ -706,39 +716,12 @@ impl AuthView {
                                                 |el, v| {
                                                     let h = v.clamp(0.0, 1.2);
                                                     let p = (-v).clamp(0.0, 1.0);
-                                                    let top_col = if p > 0.01 {
-                                                        lerp_rgb(0xFFFFFF, 0xF3EEE8, p)
-                                                    } else {
-                                                        lerp_rgb(0xFFFFFF, 0xFFFFFF, h)
-                                                    };
-                                                    let bot_col = if p > 0.01 {
-                                                        lerp_rgb(0xF4EFEA, 0xFAF7F4, p)
-                                                    } else {
-                                                        lerp_rgb(0xF4EFEA, 0xFAF3EC, h)
-                                                    };
-                                                    let bd = if p > 0.01 {
-                                                        lerp_rgb(0xE4DDD5, 0xD96A40, p)
-                                                    } else {
-                                                        lerp_rgb(0xE4DDD5, BRAND_PRIMARY, h * 0.75)
-                                                    };
+                                                    let flat = if p > 0.01 { color(crate::theme::BG_HOVER) } else { color(crate::theme::BG_SUBTLE) };
+                                                    let bd = lerp_rgb(0xF0F0F4, 0xE2E2EA, h.clamp(0.0, 1.0));
                                                     let lift = -1.6 * h + 1.2 * p;
-                                                    let sh_a = (0.07 + 0.06 * h - 0.04 * p).max(0.02);
-                                                    let sh_y = (3.5 + 4.5 * h - 2.0 * p).max(1.0);
-                                                    let sh_b = (10.0 + 10.0 * h - 5.0 * p).max(4.0);
-                                                    let top_shine = (0.95 - 0.45 * p).max(0.3);
-                                                    let bot_shade = (0.07 + 0.03 * h - 0.04 * p).max(0.02);
-                                                    el.bg(linear_gradient(
-                                                        180.0,
-                                                        linear_color_stop(top_col, 0.0),
-                                                        linear_color_stop(bot_col, 1.0),
-                                                    ))
+                                                    el.bg(flat)
                                                     .border_color(bd)
                                                     .mt(px(lift))
-                                                    .shadow(vec![
-                                                        make_inset_shadow(0xFFFFFF, top_shine, 2.0, 2.5),
-                                                        make_inset_shadow(0x181512, bot_shade, -2.0, 3.5),
-                                                        make_shadow(0x181512, sh_a, sh_y, sh_b),
-                                                    ])
                                                 },
                                             ),
                                     )
@@ -755,7 +738,7 @@ impl AuthView {
                                             .id("oauth-discord")
                                             .flex_1()
                                             .h(px(46.0))
-                                            .rounded(px(16.0))
+                                            .rounded(px(10.0))
                                             .border_1()
                                             .cursor_pointer()
                                             .flex()
@@ -812,39 +795,12 @@ impl AuthView {
                                                 |el, v| {
                                                     let h = v.clamp(0.0, 1.2);
                                                     let p = (-v).clamp(0.0, 1.0);
-                                                    let top_col = if p > 0.01 {
-                                                        lerp_rgb(0xFFFFFF, 0xECEEFE, p)
-                                                    } else {
-                                                        lerp_rgb(0xFFFFFF, 0xFFFFFF, h)
-                                                    };
-                                                    let bot_col = if p > 0.01 {
-                                                        lerp_rgb(0xF4EFEA, 0xF5F6FF, p)
-                                                    } else {
-                                                        lerp_rgb(0xF4EFEA, 0xF1F3FF, h)
-                                                    };
-                                                    let bd = if p > 0.01 {
-                                                        lerp_rgb(0xE4DDD5, 0x4752C4, p)
-                                                    } else {
-                                                        lerp_rgb(0xE4DDD5, DISCORD_BG, h * 0.75)
-                                                    };
+                                                    let flat = if p > 0.01 { color(crate::theme::BG_HOVER) } else { color(crate::theme::BG_SUBTLE) };
+                                                    let bd = lerp_rgb(0xF0F0F4, 0xE2E2EA, h.clamp(0.0, 1.0));
                                                     let lift = -1.6 * h + 1.2 * p;
-                                                    let sh_a = (0.07 + 0.10 * h - 0.04 * p).max(0.02);
-                                                    let sh_y = (3.5 + 4.5 * h - 2.0 * p).max(1.0);
-                                                    let sh_b = (10.0 + 10.0 * h - 5.0 * p).max(4.0);
-                                                    let top_shine = (0.95 - 0.45 * p).max(0.3);
-                                                    let bot_shade = (0.07 + 0.03 * h - 0.04 * p).max(0.02);
-                                                    el.bg(linear_gradient(
-                                                        180.0,
-                                                        linear_color_stop(top_col, 0.0),
-                                                        linear_color_stop(bot_col, 1.0),
-                                                    ))
+                                                    el.bg(flat)
                                                     .border_color(bd)
                                                     .mt(px(lift))
-                                                    .shadow(vec![
-                                                        make_inset_shadow(0xFFFFFF, top_shine, 2.0, 2.5),
-                                                        make_inset_shadow(0x181512, bot_shade, -2.0, 3.5),
-                                                        make_shadow(DISCORD_BG, sh_a, sh_y, sh_b),
-                                                    ])
                                                 },
                                             ),
                                     )
@@ -918,7 +874,7 @@ impl AuthView {
                                 .border_1()
                                 .border_color(color(crate::theme::BRAND_PEACH))
                                 .text_size(px(12.5))
-                                .text_color(color(BRAND_PRIMARY))
+                                .text_color(color(crate::theme::ACCENT_INK))
                                 .child(note),
                         )
                     })
@@ -936,7 +892,7 @@ impl AuthView {
                                         .id("auth-submit")
                                         .h(px(48.0))
                                         .w_full()
-                                        .rounded(px(16.0))
+                                        .rounded(px(10.0))
                                         .border_1()
                                         .cursor_pointer()
                                         .flex()
@@ -945,7 +901,7 @@ impl AuthView {
                                         .text_size(px(14.0))
                                         .line_height(px(14.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(TEXT_ON_BRAND))
+                                        .text_color(color(crate::theme::ON_ACCENT))
                                         .on_hover(cx.listener(|this, hovered, _win, cx| {
                                             if this.submit_btn.set_hover(*hovered) {
                                                 cx.notify();
@@ -987,39 +943,18 @@ impl AuthView {
                                             |el, v| {
                                                 let h = v.clamp(0.0, 1.2);
                                                 let p = (-v).clamp(0.0, 1.0);
-                                                let top_col = if p > 0.01 {
-                                                    lerp_rgb(0xF6946C, 0xDF6A3E, p)
-                                                } else {
-                                                    lerp_rgb(0xF6946C, 0xFA9F7A, h)
-                                                };
-                                                let bot_col = if p > 0.01 {
-                                                    lerp_rgb(0xE36B3F, 0xD25B2F, p)
-                                                } else {
-                                                    lerp_rgb(0xE36B3F, 0xDC6235, h)
+                                                let flat = gpui::Rgba {
+                                                    a: 1.0,
+                                                    ..color(if h > 0.5 || p > 0.01 {
+                                                        crate::theme::BRAND_HOVER
+                                                    } else {
+                                                        BRAND_PRIMARY
+                                                    })
                                                 };
                                                 let lift = -1.8 * h + 1.2 * p;
-                                                let sh_a = (0.26 + 0.16 * h - 0.12 * p).max(0.10);
-                                                let sh_y = (5.0 + 5.0 * h - 3.0 * p).max(1.5);
-                                                let sh_b = (14.0 + 10.0 * h - 7.0 * p).max(5.0);
-                                                let top_shine = (0.46 + 0.14 * h - 0.28 * p).max(0.15);
-                                                let bot_shade = (0.22 - 0.08 * p).max(0.10);
-                                                el.bg(linear_gradient(
-                                                    180.0,
-                                                    linear_color_stop(top_col, 0.0),
-                                                    linear_color_stop(bot_col, 1.0),
-                                                ))
-                                                .border_color(color(0xDF6C40))
+                                                el.bg(flat)
+                                                .border_color(color_alpha(0x00000000))
                                                 .mt(px(lift))
-                                                .shadow(vec![
-                                                    make_inset_shadow(0xFFFFFF, top_shine, 2.0, 3.0),
-                                                    make_inset_shadow(0x8A2E0E, bot_shade, -2.5, 4.0),
-                                                    make_shadow(
-                                                        BRAND_PRIMARY,
-                                                        sh_a,
-                                                        sh_y,
-                                                        sh_b,
-                                                    ),
-                                                ])
                                             },
                                         ),
                                 )
@@ -1048,7 +983,7 @@ impl AuthView {
                                     .id("auth-switch-link")
                                     .cursor_pointer()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(color(BRAND_PRIMARY))
+                                    .text_color(color(crate::theme::ACCENT_INK))
                                     .hover(|s| s.text_color(color(BRAND_HOVER)))
                                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                                         let next = if is_signin {
@@ -1075,6 +1010,7 @@ impl Render for AuthView {
             .size_full()
             .flex()
             .flex_row()
+            .font_family(crate::theme::FONT_UI)
             .bg(color(BG_WHITE))
             .child(self.render_brand_panel())
             .child(self.render_form_panel(cx))

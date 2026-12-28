@@ -26,9 +26,18 @@ pub const BRAND_TINT: u32 = 0xFFF3EC;
 
 pub const TEXT_PRIMARY: u32 = 0x111114;
 pub const TEXT_SECONDARY: u32 = 0x55555E;
-pub const TEXT_MUTED: u32 = 0x8A8A96;
+pub const TEXT_MUTED: u32 = 0x6C6C78;
 /// Distinct sentinel (visually pure white) so `color(TEXT_ON_BRAND)` stays pure white in Dark Mode!
 pub const TEXT_ON_BRAND: u32 = 0xFEFEFF;
+
+/// Text and icons on a solid accent surface (dark ink or white, whichever reads best).
+pub const ON_ACCENT: u32 = 0x2A0F04;
+/// Accent darkened (or lightened in dark mode) until small text is readable.
+pub const ACCENT_INK: u32 = 0xB0421B;
+/// Accent for large display text.
+pub const ACCENT_DISPLAY: u32 = 0xE2683B;
+/// Window frame around the rounded content panel.
+pub const BG_FRAME: u32 = 0xE9E9EC;
 
 pub const DANGER: u32 = 0xDC2626;
 pub const DANGER_BG: u32 = 0xFEF2F2;
@@ -132,6 +141,49 @@ fn blend_hex(a: u32, b: u32, t: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+fn luminance(c: u32) -> f32 {
+    let ch = |shift: u32| {
+        let v = ((c >> shift) & 0xFF) as f32 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+}
+
+fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Push `accent` towards black (light mode) or white (dark mode) until it reaches `ratio` on `bg`.
+fn readable(accent: u32, bg: u32, ratio: f32, dark: bool) -> u32 {
+    let target = if dark { 0xFFFFFF } else { 0x000000 };
+    let mut c = accent;
+    let mut t = 0.0;
+    while t <= 0.7 && contrast(c, bg) < ratio {
+        t += 0.02;
+        c = blend_hex(accent, target, t);
+    }
+    c
+}
+
+/// Readable text colour on top of any solid accent.
+pub fn on_accent_for(accent: u32) -> u32 {
+    if contrast(accent, ON_ACCENT) >= contrast(accent, 0xFFFFFF) {
+        ON_ACCENT
+    } else {
+        0xFFFFFF
+    }
+}
+
+/// Mix `c` towards black.
+pub fn darken(c: u32, t: f32) -> u32 {
+    blend_hex(c, 0x000000, t)
+}
+
 pub fn raw_color(hex: u32) -> Rgba {
     rgb(hex)
 }
@@ -143,6 +195,10 @@ pub fn resolve_rgb(hex: u32) -> u32 {
     match hex {
         TEXT_ON_BRAND => 0xFFFFFF,
         BRAND_PRIMARY => accent,
+        ON_ACCENT => on_accent_for(accent),
+        ACCENT_INK => readable(accent, resolve_rgb(BRAND_TINT), 4.5, dark),
+        ACCENT_DISPLAY => readable(accent, resolve_rgb(BG_WHITE), 3.3, dark),
+        BG_FRAME if dark => 0x0E0E13,
         BRAND_HOVER => blend_hex(accent, 0x000000, 0.14),
         // Glossy domed accent highlights & bevels (derived dynamically from any custom accent!)
         0xF6956E | 0xF5936B | 0xF69B75 => blend_hex(accent, 0xFFFFFF, 0.22),
@@ -151,38 +207,38 @@ pub fn resolve_rgb(hex: u32) -> u32 {
         0x9E3D18 | 0xD25B2F | 0xDC6235 => blend_hex(accent, 0x000000, 0.30),
         0xFDE0D2 => {
             if dark {
-                blend_hex(accent, 0x16161E, 0.64)
+                blend_hex(accent, 0x17171D, 0.64)
             } else {
                 blend_hex(accent, 0xFFFFFF, 0.78)
             }
         }
         BRAND_PEACH => {
             if dark {
-                blend_hex(accent, 0x16161E, 0.52)
+                blend_hex(accent, 0x17171D, 0.52)
             } else {
                 blend_hex(accent, 0xFFFFFF, 0.68)
             }
         }
         BRAND_TINT => {
             if dark {
-                blend_hex(accent, 0x16161E, 0.80)
+                blend_hex(accent, 0x17171D, 0.80)
             } else {
                 blend_hex(accent, 0xFFFFFF, 0.88)
             }
         }
         // Dark Mode semantic surface, border & neutral remapping
-        BG_WHITE if dark => 0x0E0E13,
-        0xFDFDFD | 0xFAFAFC if dark => 0x14141B,
-        BG_ALABASTER | 0xF7F7FA | 0xF5F5F8 | 0xF4EFEA | 0xF7F4F0 if dark => 0x16161F,
-        BG_SUBTLE | 0xF1F2F7 | 0xEFEFF5 if dark => 0x1E1E29,
-        BG_HOVER | 0xEAEAF0 | 0xEAEBF2 | 0xE8E8F0 | 0xEAEAF2 if dark => 0x252533,
+        BG_WHITE if dark => 0x17171D,
+        0xFDFDFD | 0xFAFAFC if dark => 0x1B1B22,
+        BG_ALABASTER | 0xF7F7FA | 0xF5F5F8 | 0xF4EFEA | 0xF7F4F0 if dark => 0x1F1F27,
+        BG_SUBTLE | 0xF1F2F7 | 0xEFEFF5 if dark => 0x282832,
+        BG_HOVER | 0xEAEAF0 | 0xEAEBF2 | 0xE8E8F0 | 0xEAEAF2 if dark => 0x32323E,
         0xE4E6F0 | 0xE2E2EA | 0xE2E4EE | 0xE0E2EC | 0xE4DDD5 if dark => 0x2D2D3D,
-        BORDER_SUBTLE if dark => 0x22222E,
-        BORDER_DEFAULT if dark => 0x2D2D3B,
+        BORDER_SUBTLE if dark => 0x2A2A35,
+        BORDER_DEFAULT if dark => 0x373745,
         BORDER_STRONG | 0xD0D0DA | 0xD2D2DC | 0xC2C2CE if dark => 0x424256,
         TEXT_PRIMARY if dark => 0xF5F5FA,
         TEXT_SECONDARY if dark => 0xA4A4B4,
-        TEXT_MUTED if dark => 0x767686,
+        TEXT_MUTED if dark => 0x9393A3,
         DANGER_BG if dark => 0x2D1418,
         DANGER_BORDER if dark => 0x5C2228,
         0xFEE2E2 if dark => 0x36161B,

@@ -1112,7 +1112,24 @@ impl HomeView {
         }
         let left: f32 = bounds.origin.x.into();
         let mx: f32 = mouse_x.into();
-        let frac = ((mx - left) / width).clamp(0.0, 1.0);
+        self.set_volume((mx - left) / width, cx);
+    }
+
+    /// Mouse wheel over the volume control: about 5% per notch, up is louder.
+    pub(super) fn volume_from_scroll(&mut self, ev: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        let step: f32 = match ev.delta {
+            // Windows sends three lines per notch by default.
+            gpui::ScrollDelta::Lines(l) => l.y * 0.05 / 3.0,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 600.0,
+        };
+        if step != 0.0 {
+            self.set_volume(self.volume + step, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        let frac = volume.clamp(0.0, 1.0);
         self.volume = frac;
         self.muted = frac <= 0.005;
         if frac > 0.02 {

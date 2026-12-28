@@ -1,4 +1,6 @@
 use super::*;
+use crate::art::{Tint, woven};
+use crate::theme::{ACCENT_DISPLAY, ACCENT_INK, current_accent_rgb};
 
 impl HomeView {
     // ─── Page 1: Full-Width Editorial Home Studio ───────────────────────────────
@@ -7,708 +9,248 @@ impl HomeView {
         let name = self
             .user
             .display_name
-            .clone()
-            .unwrap_or_else(|| self.user.username.clone());
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&self.user.username)
+            .split_whitespace()
+            .next()
+            .unwrap_or("Loom")
+            .to_string();
         let pad_x = self.page_pad_x();
-        let content_w = self.content_width();
-        let (card_cols, card_w) = self.responsive_card_size(176.0, 224.0, 18.0);
-        let grid_cols = if content_w >= 1340.0 { 3usize } else { 2usize };
+        let usable = self.content_width() - pad_x * 2.0;
+        let cols = if usable >= 1180.0 { 3usize } else { 2usize };
+        let mixes = self.daily_mixes();
+        let mix_w = ((usable - 14.0 * 4.0) / 5.0).clamp(132.0, 240.0).floor();
 
-        // Combine smart recommendations + recent tracks for dense Quick Picks
-        let mut quick_picks: Vec<ApiTrack> = Vec::new();
-        for t in &self.recommendations {
-            if !quick_picks.iter().any(|x| x.id == t.id) {
-                quick_picks.push(t.clone());
+        let mut picks: Vec<ApiTrack> = Vec::new();
+        for t in self.recommendations.iter().chain(&self.recent_tracks) {
+            if !picks.iter().any(|x| x.id == t.id) {
+                picks.push(t.clone());
             }
         }
-        for t in &self.recent_tracks {
-            if !quick_picks.iter().any(|x| x.id == t.id) {
-                quick_picks.push(t.clone());
-            }
-        }
-        let picks_count = grid_cols * 3;
-        let picks_slice: Vec<ApiTrack> = quick_picks.iter().take(picks_count).cloned().collect();
-        let picks_queue = quick_picks.clone();
-        let recs_queue = self.recommendations.clone();
-        let recent_queue = self.recent_tracks.clone();
-
-        let top_artist = self
+        let shown = picks.len().min(cols * 3);
+        let per_col = shown.div_ceil(cols).max(1);
+        let subtitle = match self
             .recent_tracks
             .first()
             .or_else(|| self.recommendations.first())
             .and_then(|t| t.artists.first())
-            .cloned()
-            .unwrap_or_else(|| "your favorite artists".to_string());
-        let hero_covers: Vec<Option<String>> = self
-            .recent_tracks
-            .iter()
-            .chain(self.recommendations.iter())
-            .take(3)
-            .map(|t| t.cover_url.clone())
-            .collect();
+        {
+            Some(a) => format!("Tuned around {a} and your recent sessions."),
+            None => "Search for a few songs you love and your mix takes shape here.".to_string(),
+        };
+        let title = |t: String, c: u32| {
+            div()
+                .font_family(FONT_DISPLAY)
+                .text_size(px(88.0))
+                .line_height(px(82.0))
+                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                .whitespace_nowrap()
+                .text_color(color(c))
+                .child(t)
+        };
 
         div()
             .w_full()
-            .px(px(pad_x))
-            .py(px(26.0))
             .flex()
             .flex_col()
-            .gap(px(34.0))
-            // 1. Editorial Frosted Grain Hero Banner (Full-Width, Fluid, Alive)
+            .gap(px(32.0))
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .min_h(px(196.0))
-                    .rounded(px(24.0))
+                    .h(px(362.0))
                     .overflow_hidden()
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
-                    .shadow(vec![make_shadow(0x111114, 0.05, 8.0, 26.0)])
-                    // Soft textured grain editorial background (with matching 24px radius)
                     .child(
-                        img("images/playlist-empty.jpg")
+                        img(woven("hero", 945.0, 360.0, Tint::Thread([current_accent_rgb(); 4])))
                             .absolute()
-                            .inset_0()
-                            .size_full()
-                            .rounded(px(24.0))
-                            .object_fit(ObjectFit::Cover),
-                    )
-                    // Clean adaptive studio veil so display typography pops sharply in Light & Dark mode
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(24.0))
-                            .bg(if crate::theme::is_dark_mode() {
-                                linear_gradient(
-                                    105.0,
-                                    linear_color_stop(color_alpha(0x14141CF2), 0.0),
-                                    linear_color_stop(color_alpha(0x201A26D4), 1.0),
-                                )
-                            } else {
-                                linear_gradient(
-                                    105.0,
-                                    linear_color_stop(color_alpha(0xFFFFFFF0), 0.0),
-                                    linear_color_stop(color_alpha(0xFFF6F0CC), 1.0),
-                                )
-                            }),
+                            .top_0()
+                            .right_0()
+                            .w(px(945.0))
+                            .h(px(360.0)),
                     )
                     .child(
                         div()
                             .relative()
-                            .w_full()
-                            .px(px(32.0))
-                            .py(px(28.0))
+                            .size_full()
+                            .px(px(pad_x))
+                            .pt(px(64.0))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(24.0))
+                            .flex_col()
+                            .items_start()
+                            .child(title("Your mix,".into(), TEXT_PRIMARY))
+                            .child(title(name, ACCENT_DISPLAY))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .mt(px(14.0))
+                                    .max_w(px(300.0))
+                                    .text_size(px(15.0))
+                                    .line_height(px(21.0))
+                                    .text_color(color(TEXT_SECONDARY))
+                                    .child(subtitle),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(16.0))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
+                                    .flex_row()
+                                    .gap(px(8.0))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                svg()
-                                                    .path("icons/sparkles.svg")
-                                                    .size(px(13.0))
-                                                    .text_color(color(BRAND_PRIMARY)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(color(BRAND_PRIMARY))
-                                                    .child("PERSONAL MIX"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_baseline()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_DISPLAY)
-                                                    .text_size(px(34.0))
-                                                    .line_height(px(38.0))
-                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child("Welcome back,"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_DISPLAY)
-                                                    .text_size(px(34.0))
-                                                    .line_height(px(38.0))
-                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                                    .text_color(color(BRAND_PRIMARY))
-                                                    .child(name),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.5))
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .child(format!(
-                                                "Tuned around {top_artist} and your recent sessions."
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pt(px(6.0))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(10.0))
-                                            .child(
-                                                self.render_primary_btn(
-                                                    "home-quick-play",
-                                                    "Play Mix",
-                                                    Some("icons/play.svg"),
-                                                )
-                                                .h(px(40.0))
-                                                .px(px(20.0))
-                                                .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                    if let Some(first) = this
-                                                        .recommendations
-                                                        .first()
-                                                        .or_else(|| this.recent_tracks.first())
-                                                        .or_else(|| this.liked_tracks.first())
-                                                        .cloned()
-                                                    {
+                                        self.render_primary_btn("home-quick-play", "Play mix", Some("icons/play.svg"))
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                let first = this
+                                                    .recommendations
+                                                    .first()
+                                                    .or_else(|| this.recent_tracks.first())
+                                                    .or_else(|| this.liked_tracks.first())
+                                                    .cloned();
+                                                match first {
+                                                    Some(first) => {
                                                         let q = if !this.recommendations.is_empty() {
                                                             this.recommendations.clone()
                                                         } else {
                                                             this.recent_tracks.clone()
                                                         };
                                                         this.play_track(first, Some(q), cx);
-                                                    } else {
-                                                        this.navigate(Page::Search, cx);
                                                     }
-                                                })),
-                                            )
-                                            .child(
-                                                self.render_secondary_btn(
-                                                    "home-radio-btn",
-                                                    "Start Radio",
-                                                    Some("icons/radio.svg"),
-                                                )
-                                                .h(px(40.0))
-                                                .px(px(16.0))
-                                                .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                    if let Some(seed) = this
-                                                        .recent_tracks
-                                                        .first()
-                                                        .or_else(|| this.recommendations.first())
-                                                        .cloned()
-                                                    {
-                                                        this.start_track_radio(seed, cx);
-                                                    } else {
-                                                        this.navigate(Page::Search, cx);
-                                                    }
-                                                })),
-                                            )
-                                            .child(
-                                                self.render_secondary_btn(
-                                                    "home-import-btn",
-                                                    "Import Playlist",
-                                                    Some("icons/import.svg"),
-                                                )
-                                                .h(px(40.0))
-                                                .px(px(16.0))
-                                                .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                    this.navigate(Page::Import, cx);
-                                                })),
-                                            ),
-                                    ),
-                            )
-                            // Right: Overlapping Tactile Vinyl Cover Fan (when covers available)
-                            .when(!hero_covers.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .children(hero_covers.into_iter().enumerate().map(
-                                            |(idx, cov)| {
-                                                let sz = if idx == 0 { 118.0 } else { 96.0 };
-                                                div()
-                                                    .when(idx > 0, |e| e.ml(px(-26.0)))
-                                                    .rounded(px(16.0))
-                                                    .border_2()
-                                                    .border_color(color(BG_WHITE))
-                                                    .shadow(vec![make_shadow(
-                                                        0x111114, 0.16, 8.0, 22.0,
-                                                    )])
-                                                    .child(self.render_cover(
-                                                        cov.as_deref(),
-                                                        sz,
-                                                        14.0,
-                                                    ))
-                                            },
-                                        )),
-                                )
-                            }),
-                    ),
-            )
-            // 2. Multi-Column Quick Picks Grid (2 cols normal, 3 cols fullscreen — Right-Click Menu!)
-            .when(!picks_slice.is_empty(), |d| {
-                let per_col = (picks_slice.len() + grid_cols - 1) / grid_cols;
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(self.render_section_heading("Quick", "picks"))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(color(TEXT_MUTED))
-                                        .child("Right-click any song for Queue & Playlists"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .gap(px(14.0))
-                                .children((0..grid_cols).map(|col| {
-                                    let start = col * per_col;
-                                    let end = (start + per_col).min(picks_slice.len());
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .children((start..end).map(|i| {
-                                            self.render_compact_track_cell(
-                                                "home-pick",
-                                                i,
-                                                picks_slice[i].clone(),
-                                                picks_queue.clone(),
-                                                cx,
-                                            )
-                                        }))
-                                })),
-                        ),
-                )
-            })
-            // 3. Jump Back In — Full-Width Square Cards (Liked Songs + Real 2×2 Mosaic Playlists)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(self.render_section_heading("Jump", "back in"))
-                            .child(
-                                div()
-                                    .id("home-open-lib")
-                                    .text_size(px(12.5))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color(BRAND_PRIMARY))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.navigate(Page::Library, cx);
-                                    }))
-                                    .child("Open Library →"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(18.0))
-                            // Liked Songs Card
-                            .child(
-                                div()
-                                    .id("home-tile-liked")
-                                    .w(px(card_w))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(9.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.92))
-                                    .on_click(cx.listener(|this, _ev, _win, cx| {
-                                        this.navigate(Page::LikedSongs, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .rounded(px(16.0))
-                                            .shadow(vec![make_shadow(
-                                                BRAND_PRIMARY,
-                                                0.20,
-                                                6.0,
-                                                18.0,
-                                            )])
-                                            .child(self.render_liked_art(
-                                                card_w,
-                                                16.0,
-                                                card_w * 0.30,
-                                            )),
+                                                    None => this.navigate(Page::Search, cx),
+                                                }
+                                            })),
                                     )
                                     .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .text_ellipsis()
-                                                    .text_size(px(14.0))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child("Liked Songs"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(12.0))
-                                                    .text_color(color(TEXT_MUTED))
-                                                    .child(format!(
-                                                        "{} track{}",
-                                                        self.liked_tracks.len(),
-                                                        if self.liked_tracks.len() == 1 {
-                                                            ""
-                                                        } else {
-                                                            "s"
-                                                        }
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            // User Playlists with 2×2 4-Cover Mosaics!
-                            .children(
-                                self.playlists
-                                    .iter()
-                                    .take(card_cols.saturating_sub(1).max(3))
-                                    .enumerate()
-                                    .map(|(i, pl)| {
-                                        let pid = pl.id.clone();
-                                        let pname = pl.name.clone();
-                                        let count = self.playlist_counts.get(&pl.id).copied();
-                                        let sub = match count {
-                                            Some(c) => format!(
-                                                "{c} track{}",
-                                                if c == 1 { "" } else { "s" }
-                                            ),
-                                            None => {
-                                                if pl.is_public {
-                                                    "Public playlist".to_string()
-                                                } else {
-                                                    "Private playlist".to_string()
+                                        self.render_icon_btn("home-radio-btn", "icons/radio.svg", "Start radio")
+                                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                                let seed = this
+                                                    .recent_tracks
+                                                    .first()
+                                                    .or_else(|| this.recommendations.first())
+                                                    .cloned();
+                                                match seed {
+                                                    Some(seed) => this.start_track_radio(seed, cx),
+                                                    None => this.navigate(Page::Search, cx),
                                                 }
-                                            }
-                                        };
-                                        div()
-                                            .id(ElementId::Name(format!("home-pl-{i}").into()))
-                                            .w(px(card_w))
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(9.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.92))
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.open_playlist(pid.clone(), cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .rounded(px(16.0))
-                                                    .shadow(vec![make_shadow(
-                                                        0x111114, 0.08, 5.0, 16.0,
-                                                    )])
-                                                    .child(self.render_playlist_art(
-                                                        pl, card_w, 16.0,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .whitespace_nowrap()
-                                                            .overflow_hidden()
-                                                            .text_ellipsis()
-                                                            .text_size(px(14.0))
-                                                            .font_weight(
-                                                                gpui::FontWeight::SEMIBOLD,
-                                                            )
-                                                            .text_color(color(TEXT_PRIMARY))
-                                                            .child(pname),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .whitespace_nowrap()
-                                                            .text_size(px(12.0))
-                                                            .text_color(color(TEXT_MUTED))
-                                                            .child(sub),
-                                                    ),
-                                            )
-                                    }),
+                                            })),
+                                    )
+                                    .child(
+                                        self.render_icon_btn("home-studio-btn", "icons/sliders.svg", "Studio")
+                                            .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_tray(cx))),
+                                    ),
                             ),
                     ),
             )
-            // 4. Recently Played — Responsive Visual Album Shelf
+            .when(!mixes.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(px(pad_x))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(self.render_section_heading("Daily", "mixes"))
+                        .child(div().flex().flex_row().gap(px(14.0)).children(mixes.iter().map(|m| {
+                            let art = ["mix1", "mix2", "mix3", "mix4", "mix5"][m.number - 1];
+                            let queue = m.tracks.clone();
+                            self.render_shelf_card(
+                                format!("home-mix-{}", m.number),
+                                img(woven(art, mix_w, mix_w, Tint::None))
+                                    .size(px(mix_w))
+                                    .rounded(px(10.0)),
+                                format!("Mix {}", m.number),
+                                m.artists.clone(),
+                                mix_w,
+                            )
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                if let Some(first) = queue.first().cloned() {
+                                    this.play_track(first, Some(queue.clone()), cx);
+                                }
+                            }))
+                        }))),
+                )
+            })
+            .when(shown > 0, |d| {
+                d.child(
+                    div()
+                        .px(px(pad_x))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(self.render_section_heading("Quick", "picks"))
+                        .child(div().ml(px(-10.0)).flex().flex_row().gap(px(18.0)).children((0..cols).map(|c| {
+                            div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).children(
+                                (c * per_col..((c + 1) * per_col).min(shown)).map(|i| {
+                                    self.render_compact_track_cell("home-pick", i, picks[i].clone(), picks.clone(), cx)
+                                }),
+                            )
+                        }))),
+                )
+            })
             .when(!self.recent_tracks.is_empty(), |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(self.render_section_heading("Recently", "played"))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(18.0))
-                                .children(
-                                    self.recent_tracks
-                                        .iter()
-                                        .take(card_cols)
-                                        .enumerate()
-                                        .map(|(i, track)| {
-                                            let t_play = track.clone();
-                                            let t_rc = track.clone();
-                                            let q = recent_queue.clone();
-                                            let title = track.title.clone();
-                                            let artist = track.artist_line();
-                                            let cov = track.cover_url.clone();
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("home-rec-card-{i}").into(),
-                                                ))
-                                                .w(px(card_w))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(9.0))
-                                                .cursor_pointer()
-                                                .hover(|s| s.opacity(0.92))
-                                                .on_mouse_down(
-                                                    MouseButton::Right,
-                                                    cx.listener(
-                                                        move |this,
-                                                              ev: &MouseDownEvent,
-                                                              _win,
-                                                              cx| {
-                                                            cx.stop_propagation();
-                                                            this.open_track_menu(
-                                                                t_rc.clone(),
-                                                                ev.position,
-                                                                None,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _win, cx| {
-                                                        this.play_track(
-                                                            t_play.clone(),
-                                                            Some(q.clone()),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .rounded(px(16.0))
-                                                        .shadow(vec![make_shadow(
-                                                            0x111114, 0.08, 5.0, 16.0,
-                                                        )])
-                                                        .child(self.render_cover(
-                                                            cov.as_deref(),
-                                                            card_w,
-                                                            16.0,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(2.0))
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_ellipsis()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(color(TEXT_PRIMARY))
-                                                                .child(title),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_ellipsis()
-                                                                .text_size(px(12.0))
-                                                                .text_color(color(TEXT_MUTED))
-                                                                .child(artist),
-                                                        ),
-                                                )
-                                        }),
-                                ),
-                        ),
-                )
+                d.child(self.render_track_shelf("home-rec-card", "Recently", "played", &self.recent_tracks, cx))
             })
-            // 5. Picked For You — Full-Width Discovery Row
             .when(self.recommendations.len() > 3, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(self.render_section_heading("Picked", "for you"))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(18.0))
-                                .children(
-                                    self.recommendations
-                                        .iter()
-                                        .take(card_cols)
-                                        .enumerate()
-                                        .map(|(i, track)| {
-                                            let t_play = track.clone();
-                                            let t_rc = track.clone();
-                                            let q = recs_queue.clone();
-                                            let title = track.title.clone();
-                                            let artist = track.artist_line();
-                                            let cov = track.cover_url.clone();
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("home-sug-{i}").into(),
-                                                ))
-                                                .w(px(card_w))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(9.0))
-                                                .cursor_pointer()
-                                                .hover(|s| s.opacity(0.92))
-                                                .on_mouse_down(
-                                                    MouseButton::Right,
-                                                    cx.listener(
-                                                        move |this,
-                                                              ev: &MouseDownEvent,
-                                                              _win,
-                                                              cx| {
-                                                            cx.stop_propagation();
-                                                            this.open_track_menu(
-                                                                t_rc.clone(),
-                                                                ev.position,
-                                                                None,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _win, cx| {
-                                                        this.play_track(
-                                                            t_play.clone(),
-                                                            Some(q.clone()),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .rounded(px(16.0))
-                                                        .shadow(vec![make_shadow(
-                                                            0x111114, 0.08, 5.0, 16.0,
-                                                        )])
-                                                        .child(self.render_cover(
-                                                            cov.as_deref(),
-                                                            card_w,
-                                                            16.0,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(2.0))
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_ellipsis()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(color(TEXT_PRIMARY))
-                                                                .child(title),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w_full()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_ellipsis()
-                                                                .text_size(px(12.0))
-                                                                .text_color(color(TEXT_MUTED))
-                                                                .child(artist),
-                                                        ),
-                                                )
-                                        }),
-                                ),
-                        ),
-                )
+                d.child(self.render_track_shelf("home-sug", "More for", "you", &self.recommendations, cx))
             })
+    }
+
+    /// Horizontal, scrollable shelf of covers that fades into the panel edge.
+    fn render_track_shelf(
+        &self,
+        id: &'static str,
+        lead: &str,
+        accent: &str,
+        tracks: &[ApiTrack],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let pad_x = self.page_pad_x();
+        let clear: gpui::Hsla = color(BG_WHITE).into();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(div().px(px(pad_x)).child(self.render_section_heading(lead, accent)))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id(id)
+                            .w_full()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .flex()
+                            .flex_row()
+                            .gap(px(16.0))
+                            .px(px(pad_x))
+                            .children(tracks.iter().take(16).enumerate().map(|(i, track)| {
+                                let (t_play, t_rc, q) = (track.clone(), track.clone(), tracks.to_vec());
+                                self.render_shelf_card(
+                                    format!("{id}-{i}"),
+                                    self.render_cover(track.cover_url.as_deref(), 168.0, 10.0),
+                                    track.title.clone(),
+                                    track.artist_line(),
+                                    168.0,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                                        cx.stop_propagation();
+                                        this.open_track_menu(t_rc.clone(), ev.position, None, cx);
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.play_track(t_play.clone(), Some(q.clone()), cx);
+                                }))
+                            })),
+                    )
+                    .child(
+                        div().absolute().top_0().right_0().w(px(56.0)).h_full().bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(clear.opacity(0.0), 0.0),
+                            linear_color_stop(clear, 1.0),
+                        )),
+                    ),
+            )
     }
 
     // ─── Multi-Entity Discovery Card Helpers (Artists, Albums, Playlists) ───────
@@ -734,14 +276,8 @@ impl HomeView {
             .id(ElementId::Name(format!("{prefix}-art-{idx}").into()))
             .w(px(card_w))
             .p(px(14.0))
-            .rounded(px(18.0))
-            .bg(color(BG_ALABASTER))
-            .border_1()
-            .border_color(color(BORDER_SUBTLE))
-            .hover(|s| {
-                s.bg(color(BG_SUBTLE))
-                    .border_color(color(BORDER_DEFAULT))
-            })
+            .rounded(px(14.0))
+            .hover(|s| s.bg(color(BG_ALABASTER)))
             .flex()
             .flex_col()
             .items_center()
@@ -815,14 +351,8 @@ impl HomeView {
             .id(ElementId::Name(format!("{prefix}-alb-{idx}").into()))
             .w(px(card_w))
             .p(px(12.0))
-            .rounded(px(18.0))
-            .bg(color(BG_ALABASTER))
-            .border_1()
-            .border_color(color(BORDER_SUBTLE))
-            .hover(|s| {
-                s.bg(color(BG_SUBTLE))
-                    .border_color(color(BORDER_DEFAULT))
-            })
+            .rounded(px(14.0))
+            .hover(|s| s.bg(color(BG_ALABASTER)))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -888,14 +418,8 @@ impl HomeView {
             .id(ElementId::Name(format!("{prefix}-xpl-{idx}").into()))
             .w(px(card_w))
             .p(px(12.0))
-            .rounded(px(18.0))
-            .bg(color(BG_ALABASTER))
-            .border_1()
-            .border_color(color(BORDER_SUBTLE))
-            .hover(|s| {
-                s.bg(color(BG_SUBTLE))
-                    .border_color(color(BORDER_DEFAULT))
-            })
+            .rounded(px(14.0))
+            .hover(|s| s.bg(color(BG_ALABASTER)))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -967,18 +491,23 @@ impl HomeView {
             }
         }
 
-        let genres: [&str; 10] = [
-            "Hip-Hop",
-            "Pop",
-            "Electronic",
-            "R&B",
-            "Indie",
-            "Rock",
-            "Jazz",
-            "Classical",
-            "Chill",
-            "Focus",
+        let genres: [(&str, &str); 10] = [
+            ("Hip-Hop", "g_rap"),
+            ("R&B", "g_rnb"),
+            ("Electronic", "g_electronic"),
+            ("Pop", "g_pop"),
+            ("Indie", "g_indie"),
+            ("Rock", "g_rock"),
+            ("Jazz", "g_jazz"),
+            ("Classical", "g_classical"),
+            ("Chill", "g_chill"),
+            ("Focus", "g_focus"),
         ];
+        let genre_w = {
+            let usable = self.content_width() - pad_x * 2.0;
+            let cols = (usable / 170.0).floor().clamp(3.0, 5.0);
+            ((usable - 12.0 * (cols - 1.0)) / cols).floor()
+        };
 
         let search_tabs: [(SearchTab, &str); 5] = [
             (SearchTab::All, "All"),
@@ -987,7 +516,6 @@ impl HomeView {
             (SearchTab::Albums, "Albums"),
             (SearchTab::Playlists, "Playlists"),
         ];
-        let tab_idx = self.search_tab.index();
         let tab_rev = self.search_tab_rev;
 
         div()
@@ -997,106 +525,40 @@ impl HomeView {
             .flex()
             .flex_col()
             .gap(px(24.0))
-            // Header + Elevated Full-Width Search Bar
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(self.render_section_heading("Explore &", "Search"))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _win, cx| {
-                                if ev.keystroke.key == "enter" {
-                                    this.run_search(cx);
-                                }
-                            }))
-                            .child(div().flex_1().child(self.search_input.clone()))
-                            .child(
-                                self.render_primary_btn(
-                                    "search-submit",
-                                    if self.search_loading {
-                                        "Searching..."
-                                    } else {
-                                        "Search"
-                                    },
-                                    Some("icons/search.svg"),
-                                )
-                                .h(px(44.0))
-                                .px(px(22.0))
-                                .on_click(cx.listener(|this, _ev, _win, cx| {
-                                    this.run_search(cx);
-                                })),
-                            ),
-                    )
-                    // Recent Search Chips
-                    .when(!self.recent_searches.is_empty(), |d| {
-                        d.child(
+            .when(!self.recent_searches.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(color(TEXT_MUTED))
-                                        .child("Recent:"),
-                                )
-                                .children(self.recent_searches.iter().enumerate().map(|(i, q)| {
-                                    let q_run = q.clone();
-                                    div()
-                                        .id(ElementId::Name(format!("rec-q-{i}").into()))
-                                        .h(px(28.0))
-                                        .px(px(12.0))
-                                        .rounded_full()
-                                        .bg(color(BG_ALABASTER))
-                                        .border_1()
-                                        .border_color(color(BORDER_SUBTLE))
-                                        .hover(|s| {
-                                            s.bg(color(BRAND_TINT))
-                                                .border_color(color(BRAND_PEACH))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                            this.run_search_query(q_run.clone(), cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(color(TEXT_PRIMARY))
-                                                .child(q.clone()),
-                                        )
-                                }))
-                                .child(
-                                    div()
-                                        .id("rec-q-clear")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .hover(|s| s.bg(color(BG_SUBTLE)))
-                                        .text_size(px(11.5))
-                                        .text_color(color(TEXT_MUTED))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                                            this.recent_searches.clear();
-                                            cx.notify();
-                                        }))
-                                        .child("Clear"),
-                                ),
+                                .mr(px(8.0))
+                                .text_size(px(13.0))
+                                .text_color(color(TEXT_MUTED))
+                                .child("Recent"),
                         )
-                    }),
-            )
+                        .children(self.recent_searches.iter().enumerate().map(|(i, q)| {
+                            let q_run = q.clone();
+                            self.render_chip(format!("rec-q-{i}"), q, false)
+                                .px(px(10.0))
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.run_search_query(q_run.clone(), cx);
+                                }))
+                        }))
+                        .child(
+                            self.render_chip("rec-q-clear".into(), "Clear", false)
+                                .px(px(10.0))
+                                .text_color(color(ACCENT_INK))
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.recent_searches.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.search_error.clone(), |d, err| {
                 d.child(
                     div()
@@ -1134,14 +596,7 @@ impl HomeView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .font_family(FONT_DISPLAY)
-                                        .text_size(px(18.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child("Your Artists"),
-                                )
+                                .child(self.render_section_heading("Your", "artists"))
                                 .child(
                                     div()
                                         .flex()
@@ -1159,8 +614,6 @@ impl HomeView {
                                                     .px(px(16.0))
                                                     .rounded_full()
                                                     .bg(color(BG_ALABASTER))
-                                                    .border_1()
-                                                    .border_color(color(BORDER_SUBTLE))
                                                     .hover(|s| {
                                                         s.bg(color(BRAND_TINT))
                                                             .border_color(color(BRAND_PEACH))
@@ -1189,45 +642,41 @@ impl HomeView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .font_family(FONT_DISPLAY)
-                                    .text_size(px(18.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child("Genres"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(10.0))
-                                    .children(genres.into_iter().enumerate().map(|(i, genre)| {
-                                        let q = genre.to_string();
-                                        div()
-                                            .id(ElementId::Name(format!("genre-pill-{i}").into()))
-                                            .h(px(36.0))
-                                            .px(px(16.0))
-                                            .rounded_full()
-                                            .bg(color(BG_SUBTLE))
-                                            .hover(|s| s.bg(color(BG_HOVER)))
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                this.browse_genre(q.clone(), cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(color(TEXT_PRIMARY))
-                                                    .child(genre),
-                                            )
-                                    })),
-                            ),
+                            .gap(px(16.0))
+                            .child(self.render_section_heading("Browse by", "genre"))
+                            .child(div().flex().flex_row().flex_wrap().gap(px(12.0)).children(
+                                genres.into_iter().enumerate().map(|(i, (genre, art))| {
+                                    let q = genre.to_string();
+                                    div()
+                                        .id(ElementId::Name(format!("genre-pill-{i}").into()))
+                                        .relative()
+                                        .w(px(genre_w))
+                                        .h(px(104.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                            this.browse_genre(q.clone(), cx);
+                                        }))
+                                        .child(
+                                            img(woven(art, genre_w, 104.0, Tint::None))
+                                                .absolute()
+                                                .inset_0()
+                                                .w(px(genre_w))
+                                                .h(px(104.0))
+                                                .rounded(px(10.0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(14.0))
+                                                .bottom(px(11.0))
+                                                .text_size(px(17.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(color(TEXT_ON_BRAND))
+                                                .child(genre),
+                                        )
+                                }),
+                            )),
                     )
                     .into_any_element()
             } else {
@@ -1315,80 +764,18 @@ impl HomeView {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .child(
-                                    div()
-                                        .relative()
-                                        .h(px(36.0))
-                                        .p(px(3.0))
-                                        .rounded(px(12.0))
-                                        .bg(color(BG_SUBTLE))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top(px(3.0))
-                                                .left(px(3.0))
-                                                .w(px(88.0))
-                                                .h(px(30.0))
-                                                .rounded(px(9.0))
-                                                .bg(color(BG_WHITE))
-                                                .shadow(vec![make_shadow(
-                                                    0x111114, 0.08, 1.5, 5.0,
-                                                )])
-                                                .with_spring(
-                                                    "search-tab-pill",
-                                                    SpringAnimation::new(SpringConfig::new(
-                                                        420.0, 30.0, 1.0,
-                                                    ))
-                                                    .to((tab_idx as f32) * 88.0),
-                                                    |el, x| el.left(px(3.0 + x)),
-                                                ),
-                                        )
-                                        .children(search_tabs.into_iter().map(|(tab, label)| {
-                                            let active = self.search_tab == tab;
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("srch-tab-{label}").into(),
-                                                ))
-                                                .relative()
-                                                .w(px(88.0))
-                                                .h(px(30.0))
-                                                .rounded(px(9.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _win, cx| {
-                                                        if this.search_tab != tab {
-                                                            this.search_tab = tab;
-                                                            this.search_tab_rev = this
-                                                                .search_tab_rev
-                                                                .wrapping_add(1);
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .whitespace_nowrap()
-                                                        .text_size(px(12.5))
-                                                        .font_weight(if active {
-                                                            gpui::FontWeight::SEMIBOLD
-                                                        } else {
-                                                            gpui::FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(if active {
-                                                            color(TEXT_PRIMARY)
-                                                        } else {
-                                                            color(TEXT_SECONDARY)
-                                                        })
-                                                        .child(label),
-                                                )
-                                        })),
-                                ),
+                                .child(div().flex().flex_row().gap(px(4.0)).children(
+                                    search_tabs.into_iter().map(|(tab, label)| {
+                                        self.render_chip(format!("srch-tab-{label}"), label, self.search_tab == tab)
+                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                                if this.search_tab != tab {
+                                                    this.search_tab = tab;
+                                                    this.search_tab_rev = this.search_tab_rev.wrapping_add(1);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                                )),
                         )
                     })
                     // Active Search Tab Body (animated on tab switch)
@@ -1413,6 +800,10 @@ impl HomeView {
                                             let top_rc = top.clone();
                                             let top_q = results_queue.clone();
                                             let top_cov = top.cover_url.clone();
+let top_tone = self.cover_stops(
+&format!("top:{}", top.id),
+&top.cover_url.iter().cloned().collect::<Vec<_>>(),
+);
                                             d.child(
                                                 div()
                                                     .w_full()
@@ -1426,30 +817,20 @@ impl HomeView {
                                                             .flex()
                                                             .flex_col()
                                                             .gap(px(12.0))
-                                                            .child(
-                                                                div()
-                                                                    .font_family(FONT_DISPLAY)
-                                                                    .text_size(px(18.0))
-                                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                                    .text_color(color(TEXT_PRIMARY))
-                                                                    .child("Top Result"),
-                                                            )
+                                                            .child(self.render_section_heading("Top", "result"))
                                                             .child(
                                                                 div()
                                                                     .id("search-top-result-card")
                                                                     .flex_1()
                                                                     .p(px(22.0))
-                                                                    .rounded(px(20.0))
-                                                                    .bg(color(BG_ALABASTER))
-                                                                    .border_1()
-                                                                    .border_color(color(BORDER_SUBTLE))
-                                                                    .hover(|s| {
-                                                                        s.bg(color(BG_SUBTLE))
-                                                                            .border_color(color(
-                                                                                BORDER_DEFAULT,
-                                                                            ))
-                                                                    })
-                                                                    .flex()
+                                                                    .rounded(px(14.0))
+.bg(linear_gradient(
+150.0,
+linear_color_stop(crate::theme::raw_color(crate::theme::darken(top_tone[0], 0.30)), 0.0),
+linear_color_stop(crate::theme::raw_color(crate::theme::darken(top_tone[0], 0.72)), 1.0),
+))
+.hover(|s| s.opacity(0.96))
+.flex()
                                                                     .flex_col()
                                                                     .justify_between()
                                                                     .gap(px(14.0))
@@ -1490,16 +871,16 @@ impl HomeView {
                                                                     }))
                                                                     .child(
                                                                         div()
-                                                                            .rounded(px(16.0))
+                                                                            .rounded(px(10.0))
                                                                             .shadow(vec![make_shadow(
                                                                                 0x111114, 0.14, 8.0,
                                                                                 22.0,
                                                                             )])
-                                                                            .w(px(108.0))
+                                                                            .w(px(148.0))
                                                                             .child(self.render_cover(
                                                                                 top_cov.as_deref(),
-                                                                                108.0,
-                                                                                16.0,
+                                                                                148.0,
+10.0,
                                                                             )),
                                                                     )
                                                                     .child(
@@ -1517,12 +898,13 @@ impl HomeView {
                                                                                     .font_family(
                                                                                         FONT_DISPLAY,
                                                                                     )
-                                                                                    .text_size(px(22.0))
+                                                                                    .text_size(px(32.0))
+.line_height(px(38.0))
                                                                                     .font_weight(
-                                                                                        gpui::FontWeight::BOLD,
+                                                                                        gpui::FontWeight::EXTRA_BOLD,
                                                                                     )
                                                                                     .text_color(color(
-                                                                                        TEXT_PRIMARY,
+                                                                                        TEXT_ON_BRAND,
                                                                                     ))
                                                                                     .child(
                                                                                         top.title.clone(),
@@ -1533,8 +915,8 @@ impl HomeView {
                                                                                     "srch-top-res".into(),
                                                                                     &top.artists,
                                                                                     13.5,
-                                                                                    color(TEXT_SECONDARY),
-                                                                                    color(BRAND_PRIMARY),
+                                                                                    color_alpha(0xFFFFFFCC),
+color(TEXT_ON_BRAND),
                                                                                     cx,
                                                                                 ),
                                                                             ),
@@ -1608,18 +990,7 @@ impl HomeView {
                                                                     .flex_row()
                                                                     .items_center()
                                                                     .justify_between()
-                                                                    .child(
-                                                                        div()
-                                                                            .font_family(FONT_DISPLAY)
-                                                                            .text_size(px(18.0))
-                                                                            .font_weight(
-                                                                                gpui::FontWeight::BOLD,
-                                                                            )
-                                                                            .text_color(color(
-                                                                                TEXT_PRIMARY,
-                                                                            ))
-                                                                            .child("Songs"),
-                                                                    )
+                                                                    .child(self.render_section_heading("Songs", ""))
                                                                     .when(
                                                                         self.search_results.len() > 4
                                                                             && self
@@ -1631,7 +1002,7 @@ impl HomeView {
                                                                                     .id("srch-all-songs-more")
                                                                                     .text_size(px(12.5))
                                                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                                    .text_color(color(BRAND_PRIMARY))
+                                                                                    .text_color(color(crate::theme::ACCENT_INK))
                                                                                     .cursor_pointer()
                                                                                     .on_click(cx.listener(|this, _ev, _win, cx| {
                                                                                         this.search_tab = SearchTab::Songs;
@@ -1684,21 +1055,14 @@ impl HomeView {
                                                             .flex_row()
                                                             .items_center()
                                                             .justify_between()
-                                                            .child(
-                                                                div()
-                                                                    .font_family(FONT_DISPLAY)
-                                                                    .text_size(px(18.0))
-                                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                                    .text_color(color(TEXT_PRIMARY))
-                                                                    .child("Artists"),
-                                                            )
+                                                            .child(self.render_section_heading("Artists", ""))
                                                             .when(self.search_bundle.artists.len() > 6, |d| {
                                                                 d.child(
                                                                     div()
                                                                         .id("srch-all-art-more")
                                                                         .text_size(px(12.5))
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .text_color(color(BRAND_PRIMARY))
+                                                                        .text_color(color(crate::theme::ACCENT_INK))
                                                                         .cursor_pointer()
                                                                         .on_click(cx.listener(|this, _ev, _win, cx| {
                                                                             this.search_tab = SearchTab::Artists;
@@ -1747,21 +1111,14 @@ impl HomeView {
                                                             .flex_row()
                                                             .items_center()
                                                             .justify_between()
-                                                            .child(
-                                                                div()
-                                                                    .font_family(FONT_DISPLAY)
-                                                                    .text_size(px(18.0))
-                                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                                    .text_color(color(TEXT_PRIMARY))
-                                                                    .child("Albums"),
-                                                            )
+                                                            .child(self.render_section_heading("Albums", ""))
                                                             .when(self.search_bundle.albums.len() > 6, |d| {
                                                                 d.child(
                                                                     div()
                                                                         .id("srch-all-alb-more")
                                                                         .text_size(px(12.5))
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .text_color(color(BRAND_PRIMARY))
+                                                                        .text_color(color(crate::theme::ACCENT_INK))
                                                                         .cursor_pointer()
                                                                         .on_click(cx.listener(|this, _ev, _win, cx| {
                                                                             this.search_tab = SearchTab::Albums;
@@ -1810,21 +1167,14 @@ impl HomeView {
                                                             .flex_row()
                                                             .items_center()
                                                             .justify_between()
-                                                            .child(
-                                                                div()
-                                                                    .font_family(FONT_DISPLAY)
-                                                                    .text_size(px(18.0))
-                                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                                    .text_color(color(TEXT_PRIMARY))
-                                                                    .child("Playlists"),
-                                                            )
+                                                            .child(self.render_section_heading("Playlists", ""))
                                                             .when(self.search_bundle.playlists.len() > 6, |d| {
                                                                 d.child(
                                                                     div()
                                                                         .id("srch-all-pl-more")
                                                                         .text_size(px(12.5))
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                        .text_color(color(BRAND_PRIMARY))
+                                                                        .text_color(color(crate::theme::ACCENT_INK))
                                                                         .cursor_pointer()
                                                                         .on_click(cx.listener(|this, _ev, _win, cx| {
                                                                             this.search_tab = SearchTab::Playlists;
@@ -1867,14 +1217,7 @@ impl HomeView {
                                                     .flex()
                                                     .flex_col()
                                                     .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_DISPLAY)
-                                                            .text_size(px(18.0))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(color(TEXT_PRIMARY))
-                                                            .child("More Songs"),
-                                                    )
+                                                    .child(self.render_section_heading("More", "songs"))
                                                     .child(
                                                         div().flex().flex_col().gap(px(2.0)).children(
                                                             self.search_results
@@ -2061,14 +1404,7 @@ impl HomeView {
                 .items_center()
                 .justify_center()
                 .gap(px(10.0))
-                .child(
-                    div()
-                        .font_family(FONT_DISPLAY)
-                        .text_size(px(18.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(color(TEXT_PRIMARY))
-                        .child("Loading Artist..."),
-                )
+                .child(self.render_section_heading("Loading", "artist..."))
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -2087,14 +1423,7 @@ impl HomeView {
                 .flex_col()
                 .items_center()
                 .gap(px(14.0))
-                .child(
-                    div()
-                        .font_family(FONT_DISPLAY)
-                        .text_size(px(18.0))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(color(TEXT_PRIMARY))
-                        .child("Artist unavailable"),
-                )
+                .child(self.render_section_heading("Artist", "unavailable"))
                 .child(
                     self.render_secondary_btn("artist-err-back", "Go Back", None)
                         .h(px(36.0))
@@ -2128,7 +1457,7 @@ impl HomeView {
                     .relative()
                     .w_full()
                     .h(px(276.0))
-                    .rounded(px(22.0))
+                    .rounded(px(14.0))
                     .overflow_hidden()
                     .bg(color(0x18181B))
                     .shadow(vec![make_shadow(0x111114, 0.16, 10.0, 28.0)])
@@ -2139,7 +1468,7 @@ impl HomeView {
                                 .absolute()
                                 .inset_0()
                                 .size_full()
-                                .rounded(px(22.0))
+                                .rounded(px(14.0))
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
@@ -2148,7 +1477,7 @@ impl HomeView {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded(px(22.0))
+                            .rounded(px(14.0))
                             .bg(linear_gradient(
                                 180.0,
                                 linear_color_stop(color_alpha(0x0B0B0F2E), 0.0),
@@ -2163,27 +1492,7 @@ impl HomeView {
                             .p(px(28.0))
                             .flex()
                             .flex_col()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded_full()
-                                            .bg(color_alpha(0xFFFFFF22))
-                                            .border_1()
-                                            .border_color(color_alpha(0xFFFFFF30))
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(color(TEXT_ON_BRAND))
-                                            .child("ARTIST"),
-                                    ),
-                            )
+                            .justify_end()
                             .child(
                                 div()
                                     .w_full()
@@ -2207,9 +1516,9 @@ impl HomeView {
                                                     .overflow_hidden()
                                                     .text_ellipsis()
                                                     .font_family(FONT_DISPLAY)
-                                                    .text_size(px(44.0))
-                                                    .line_height(px(48.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_size(px(72.0))
+                                                    .line_height(px(80.0))
+                                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                                     .text_color(color(TEXT_ON_BRAND))
                                                     .child(artist.name.clone()),
                                             )
@@ -2400,14 +1709,7 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
-                        .child(
-                            div()
-                                .font_family(FONT_DISPLAY)
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Top Songs"),
-                        )
+                        .child(self.render_section_heading("Top", "songs"))
                         .child(
                             div().flex().flex_col().gap(px(2.0)).children(
                                 top_queue.iter().enumerate().map(|(i, t)| {
@@ -2431,14 +1733,7 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(
-                            div()
-                                .font_family(FONT_DISPLAY)
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Albums"),
-                        )
+                        .child(self.render_section_heading("Albums", ""))
                         .child(
                             div()
                                 .flex()
@@ -2458,14 +1753,7 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(
-                            div()
-                                .font_family(FONT_DISPLAY)
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Singles & EPs"),
-                        )
+                        .child(self.render_section_heading("Singles", "& eps"))
                         .child(
                             div()
                                 .flex()
@@ -2485,14 +1773,7 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(
-                            div()
-                                .font_family(FONT_DISPLAY)
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Featured On"),
-                        )
+                        .child(self.render_section_heading("Featured", "on"))
                         .child(
                             div()
                                 .flex()
@@ -2512,14 +1793,7 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(
-                            div()
-                                .font_family(FONT_DISPLAY)
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Fans Might Also Like"),
-                        )
+                        .child(self.render_section_heading("Fans", "might also like"))
                         .child(
                             div()
                                 .flex()
@@ -2541,22 +1815,13 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
-                        .child(
-                            div()
-                                .font_family(FONT_DISPLAY)
-                                .text_size(px(20.0))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("About"),
-                        )
+                        .child(self.render_section_heading("About", ""))
                         .child(
                             div()
                                 .w_full()
                                 .p(px(20.0))
-                                .rounded(px(18.0))
+                                .rounded(px(14.0))
                                 .bg(color(BG_ALABASTER))
-                                .border_1()
-                                .border_color(color(BORDER_SUBTLE))
                                 .text_size(px(13.5))
                                 .line_height(px(21.0))
                                 .text_color(color(TEXT_SECONDARY))
@@ -2571,7 +1836,6 @@ impl HomeView {
 
     pub(super) fn render_collection_page(&self, is_album: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let pad_x = self.page_pad_x();
-        let kind_label = if is_album { "ALBUM" } else { "PLAYLIST" };
 
         if self.collection_loading {
             return div()
@@ -2643,23 +1907,32 @@ impl HomeView {
         div()
             .w_full()
             .px(px(pad_x))
-            .py(px(28.0))
+            .relative()
+            .pt(px(140.0))
+            .pb(px(28.0))
             .flex()
             .flex_col()
             .gap(px(26.0))
+            .child(self.render_woven_band(self.cover_stops(
+                &format!("col:{}", col.title),
+                &col.cover_url.iter().cloned().collect::<Vec<_>>(),
+            )))
             // Header Card
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_row()
+                    .relative()
                     .items_end()
                     .gap(px(26.0))
                     .child(
                         div()
-                            .rounded(px(20.0))
-                            .shadow(vec![make_shadow(0x111114, 0.16, 10.0, 26.0)])
-                            .child(self.render_cover(col.cover_url.as_deref(), 184.0, 20.0)),
+                            .rounded(px(14.0))
+                            .p(px(5.0))
+                            .bg(color(BG_WHITE))
+                            .shadow(vec![make_shadow(0x111114, 0.20, 12.0, 32.0)])
+                            .child(self.render_cover(col.cover_url.as_deref(), 196.0, 10.0)),
                     )
                     .child(
                         div()
@@ -2670,18 +1943,11 @@ impl HomeView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(color(BRAND_PRIMARY))
-                                    .child(kind_label),
-                            )
-                            .child(
-                                div()
                                     .w_full()
                                     .font_family(FONT_DISPLAY)
-                                    .text_size(px(34.0))
-                                    .line_height(px(38.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_size(px(if col.title.chars().count() > 20 { 38.0 } else { 56.0 }))
+                                    .line_height(px(if col.title.chars().count() > 20 { 42.0 } else { 60.0 }))
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(color(TEXT_PRIMARY))
                                     .child(col.title.clone()),
                             )
@@ -2755,7 +2021,7 @@ impl HomeView {
                                         .child(
                                             self.render_primary_btn(
                                                 "col-play-all",
-                                                "Play All",
+                                                "Play all",
                                                 Some("icons/play.svg"),
                                             )
                                             .h(px(38.0))
@@ -2810,6 +2076,9 @@ impl HomeView {
                     .into_any_element()
             } else {
                 div()
+                    .p(px(6.0))
+                    .rounded(px(14.0))
+                    .bg(color(BG_ALABASTER))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))

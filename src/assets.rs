@@ -3,8 +3,6 @@ use std::borrow::Cow;
 
 const LOOM_SVG: &[u8] = include_bytes!("../assets/icons/loom.svg");
 const LOOM_WHITE_SVG: &[u8] = include_bytes!("../assets/icons/loom-white.svg");
-const GRADIENT_JPEG: &[u8] = include_bytes!("../assets/images/gradient.jpeg");
-const PLAYLIST_EMPTY_JPG: &[u8] = include_bytes!("../assets/images/playlist-empty.jpg");
 const BOOK_PAPER_JPG: &[u8] = include_bytes!("../assets/images/book-paper.jpg");
 
 // Custom Bundled Fonts (SIL Open Font License)
@@ -107,8 +105,6 @@ impl AssetSource for LoomAssets {
             "icons/loom-white.svg" => Some(LOOM_WHITE_SVG),
             "icons/loom-top-white.svg" => Some(LOOM_TOP_WHITE_SVG),
             "icons/loom-bottom-white.svg" => Some(LOOM_BOTTOM_WHITE_SVG),
-            "images/gradient.jpeg" => Some(GRADIENT_JPEG),
-            "images/playlist-empty.jpg" => Some(PLAYLIST_EMPTY_JPG),
             "images/book-paper.jpg" => Some(BOOK_PAPER_JPG),
             "icons/discord.svg" => Some(DISCORD_SVG),
             "icons/google-blue.svg" => Some(GOOGLE_BLUE_SVG),
@@ -177,8 +173,6 @@ impl AssetSource for LoomAssets {
             "icons/loom-white.svg".into(),
             "icons/loom-top-white.svg".into(),
             "icons/loom-bottom-white.svg".into(),
-            "images/gradient.jpeg".into(),
-            "images/playlist-empty.jpg".into(),
             "images/book-paper.jpg".into(),
             "icons/discord.svg".into(),
             "icons/google-blue.svg".into(),

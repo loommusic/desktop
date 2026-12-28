@@ -282,7 +282,7 @@ impl HomeView {
                 .bg(color(0x141418))
                 .flex()
                 .flex_col()
-                .child(self.render_top_bar(true, cx))
+                .child(self.render_lyrics_bar(cx))
                 .child(
                     div()
                         .flex_1()
@@ -403,7 +403,7 @@ impl HomeView {
                     .flex()
                     .flex_col()
                     // Same Persistent Top Bar with Crisp Dark Window Controls (─ ▢ ×)!
-                    .child(self.render_top_bar(true, cx))
+                    .child(self.render_lyrics_bar(cx))
                     // Centered Responsive Split Content Stage (fills fullscreen gracefully!)
                     .child(
                         div()
@@ -564,25 +564,13 @@ impl HomeView {
                                                                     },
                                                                 ),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .relative()
-                                                                    .h(px(4.5))
-                                                                    .w_full()
-                                                                    .rounded_full()
-                                                                    .bg(color_alpha(0xFFFFFF26))
-                                                                    .child(
-                                                                        div()
-                                                                            .h_full()
-                                                                            .w(gpui::relative(
-                                                                                progress,
-                                                                            ))
-                                                                            .rounded_full()
-                                                                            .bg(color(
-                                                                                TEXT_ON_BRAND,
-                                                                            )),
-                                                                    ),
-                                                            ),
+                                                            .child(self.render_thread(
+                                                                progress,
+                                                                self.is_playing && !self.seeking,
+                                                                if self.is_playing { 4.0 } else { 0.0 },
+                                                                color(TEXT_ON_BRAND),
+                                                                Some(color_alpha(0xFFFFFF3D)),
+                                                            )),
                                                     ),
                                             )
                                             .child(
@@ -738,6 +726,9 @@ impl HomeView {
                                             .child(
                                                 div()
                                                     .id("lyr-mute")
+                                                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _win, cx| {
+                                                        this.volume_from_scroll(ev, cx);
+                                                    }))
                                                     .size(px(28.0))
                                                     .rounded(px(7.0))
                                                     .hover(|s| s.bg(color_alpha(0xFFFFFF16)))
@@ -777,7 +768,10 @@ impl HomeView {
                                                     .child(
                                                         div()
                                                             .id("lyr-vol-track")
-                                                            .h(px(16.0))
+                                                            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _win, cx| {
+                                                                this.volume_from_scroll(ev, cx);
+                                                            }))
+                                                            .h(px(28.0))
                                                             .w_full()
                                                             .flex()
                                                             .items_center()

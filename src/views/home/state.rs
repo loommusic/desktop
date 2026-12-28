@@ -656,6 +656,7 @@ impl HomeView {
     pub(super) fn apply_page(&mut self, target: Page, cx: &mut Context<Self>) {
         self.page = target.clone();
         self.page_anim_rev = self.page_anim_rev.wrapping_add(1);
+        self.playlist_search_input.update(cx, |i, cx| i.clear(cx));
         match target {
             Page::Wrapped if self.wrapped_data.is_none() => {
                 self.load_wrapped(self.wrapped_period, cx);
@@ -716,16 +717,18 @@ impl HomeView {
             } else {
                 None
             };
-            Ok::<_, String>((url_owned, format, bytes, ambient))
+            let mips = crate::art::build_mips(&bytes);
+            Ok::<_, String>((url_owned, format, bytes, ambient, mips))
         });
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |view, cx| match res {
-                Ok((url_key, format, bytes, ambient_opt)) => {
+                Ok((url_key, format, bytes, ambient_opt, mips)) => {
                     view.image_inflight.remove(&url_key);
-                    view.image_cache
-                        .insert(url_key.clone(), Arc::new(Image::from_bytes(format, bytes)));
+                    let image = Arc::new(Image::from_bytes(format, bytes));
+                    crate::art::store_mips(image.id(), mips);
+                    view.image_cache.insert(url_key.clone(), image);
                     if let Some(amb_data) = ambient_opt {
                         let orbs = amb_data
                             .orb_pngs
@@ -1213,7 +1216,7 @@ impl HomeView {
                 let dt_ms = (dt_s as f64) * 1000.0;
                 view.last_tick = now;
 
-                if view.lyrics_open || view.visual_open {
+                if view.lyrics_open || view.visual_open || view.is_playing {
                     view.anim_time_s += dt_s;
                 }
 

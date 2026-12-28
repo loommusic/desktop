@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::{ACCENT_INK, current_accent_rgb};
 
 impl HomeView {
     // ─── Page 3: Full-Width Library Gallery (2×2 Playlist Mosaics + Filters!) ───
@@ -12,7 +13,6 @@ impl HomeView {
             (LibraryFilter::Liked, "Liked Songs"),
             (LibraryFilter::Recent, "Recent"),
         ];
-        let filter_idx = self.library_filter.index();
         let lib_rev = self.library_anim_rev;
         let show_liked = matches!(self.library_filter, LibraryFilter::All | LibraryFilter::Liked);
         let show_playlists = matches!(
@@ -29,91 +29,15 @@ impl HomeView {
             .flex()
             .flex_col()
             .gap(px(24.0))
-            // Header + Spring-Sliding Filter Bar + Grid/List + Shuffle + Actions
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(18.0))
-                            .child(self.render_section_heading("Your", "Library"))
-                            .child(
-                                div()
-                                    .relative()
-                                    .h(px(36.0))
-                                    .p(px(3.0))
-                                    .rounded(px(12.0))
-                                    .bg(color(BG_SUBTLE))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top(px(3.0))
-                                            .left(px(3.0))
-                                            .w(px(94.0))
-                                            .h(px(30.0))
-                                            .rounded(px(9.0))
-                                            .bg(color(BG_WHITE))
-                                            .shadow(vec![make_shadow(0x111114, 0.08, 1.5, 5.0)])
-                                            .with_spring(
-                                                "lib-filter-pill",
-                                                SpringAnimation::new(SpringConfig::new(
-                                                    420.0, 30.0, 1.0,
-                                                ))
-                                                .to((filter_idx as f32) * 94.0),
-                                                |el, x| el.left(px(3.0 + x)),
-                                            ),
-                                    )
-                                    .children(filters.into_iter().map(|(f, label)| {
-                                        let active = self.library_filter == f;
-                                        div()
-                                            .id(ElementId::Name(format!("lib-f-{label}").into()))
-                                            .relative()
-                                            .w(px(94.0))
-                                            .h(px(30.0))
-                                            .rounded(px(9.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                                if this.library_filter != f {
-                                                    this.library_filter = f;
-                                                    this.library_anim_rev =
-                                                        this.library_anim_rev.wrapping_add(1);
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(
-                                                div()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(if active {
-                                                        gpui::FontWeight::SEMIBOLD
-                                                    } else {
-                                                        gpui::FontWeight::MEDIUM
-                                                    })
-                                                    .text_color(if active {
-                                                        color(TEXT_PRIMARY)
-                                                    } else {
-                                                        color(TEXT_SECONDARY)
-                                                    })
-                                                    .child(label),
-                                            )
-                                    })),
-                            ),
-                    )
+                    .child(self.render_page_title("Your", "library"))
                     .child(
                         div()
                             .flex()
@@ -126,7 +50,7 @@ impl HomeView {
                                     .relative()
                                     .h(px(36.0))
                                     .p(px(3.0))
-                                    .rounded(px(11.0))
+                                    .rounded(px(10.0))
                                     .bg(color(BG_SUBTLE))
                                     .flex()
                                     .flex_row()
@@ -208,11 +132,7 @@ impl HomeView {
                             )
                             .when(!self.liked_tracks.is_empty(), |d| {
                                 d.child(
-                                    self.render_secondary_btn(
-                                        "lib-shuffle-btn",
-                                        "Shuffle",
-                                        Some("icons/shuffle.svg"),
-                                    )
+                                    self.render_icon_btn("lib-shuffle-btn", "icons/shuffle.svg", "Shuffle liked songs")
                                     .on_click(cx.listener(|this, _ev, _win, cx| {
                                         this.play_shuffled(this.liked_tracks.clone(), cx);
                                     })),
@@ -221,7 +141,7 @@ impl HomeView {
                             .child(
                                 self.render_secondary_btn(
                                     "lib-import-btn",
-                                    "Import Playlist",
+                                    "Import",
                                     Some("icons/import.svg"),
                                 )
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
@@ -234,9 +154,9 @@ impl HomeView {
                                     if self.show_new_playlist {
                                         "Cancel"
                                     } else {
-                                        "Create Playlist"
+                                        "New playlist"
                                     },
-                                    Some("icons/plus.svg"),
+                                    Some(if self.show_new_playlist { "icons/x.svg" } else { "icons/plus.svg" }),
                                 )
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                     this.show_new_playlist = !this.show_new_playlist;
@@ -245,15 +165,22 @@ impl HomeView {
                             ),
                     ),
             )
-            // Inline New Playlist Bar (Pixel-Aligned!)
+            .child(div().flex().flex_row().gap(px(4.0)).children(filters.into_iter().map(|(f, label)| {
+                self.render_chip(format!("lib-f-{label}"), label, self.library_filter == f)
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        if this.library_filter != f {
+                            this.library_filter = f;
+                            this.library_anim_rev = this.library_anim_rev.wrapping_add(1);
+                            cx.notify();
+                        }
+                    }))
+            })))
             .when(self.show_new_playlist, |d| {
                 d.child(
                     div()
                         .p(px(14.0))
                         .rounded(px(16.0))
                         .bg(color(BG_ALABASTER))
-                        .border_1()
-                        .border_color(color(BORDER_SUBTLE))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -313,6 +240,8 @@ impl HomeView {
                         }))
                         .into_any_element()
                 }
+            } else if self.library_grid_mode && self.library_filter == LibraryFilter::All {
+                self.render_library_overview(card_w, cx).into_any_element()
             } else if self.library_grid_mode {
                 div()
                     .w_full()
@@ -336,13 +265,9 @@ impl HomeView {
                                 }))
                                 .child(
                                     div()
-                                        .rounded(px(18.0))
+                                        .rounded(px(12.0))
                                         .shadow(vec![make_shadow(BRAND_PRIMARY, 0.22, 6.0, 20.0)])
-                                        .child(self.render_liked_art(
-                                            card_w,
-                                            18.0,
-                                            card_w * 0.30,
-                                        )),
+                                        .child(self.render_liked_art(card_w, 12.0)),
                                 )
                                 .child(
                                     div()
@@ -405,9 +330,9 @@ impl HomeView {
                                 }))
                                 .child(
                                     div()
-                                        .rounded(px(18.0))
+                                        .rounded(px(12.0))
                                         .shadow(vec![make_shadow(0x111114, 0.09, 5.0, 16.0)])
-                                        .child(self.render_playlist_art(pl, card_w, 18.0)),
+                                        .child(self.render_playlist_art(pl, card_w, 12.0)),
                                 )
                                 .child(
                                     div()
@@ -460,7 +385,7 @@ impl HomeView {
                                 .on_click(cx.listener(|this, _ev, _win, cx| {
                                     this.navigate(Page::LikedSongs, cx);
                                 }))
-                                .child(self.render_liked_art(46.0, 10.0, 18.0))
+                                .child(self.render_liked_art(46.0, 8.0))
                                 .child(
                                     div()
                                         .flex_1()
@@ -534,353 +459,467 @@ impl HomeView {
             )
     }
 
-    // ─── Page 4: Liked Songs Dedicated Page (Full-Width Responsive!) ────────────
+    /// Two large cards, the other playlists, then recent listening.
+    fn render_library_overview(&self, card_w: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let art = 200.0;
+        let count = |n: usize| format!("{n} track{}", if n == 1 { "" } else { "s" });
+        let card = |id: &'static str, art_el: gpui::AnyElement, title: String, sub: String| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .h(px(art))
+                .rounded(px(14.0))
+                .flex()
+                .flex_row()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.94))
+                .child(art_el)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(22.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_family(FONT_DISPLAY)
+                                .text_size(px(28.0))
+                                .line_height(px(32.0))
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.0))
+                                .text_size(px(13.5))
+                                .line_height(px(19.0))
+                                .text_color(color(TEXT_SECONDARY))
+                                .child(sub),
+                        ),
+                )
+        };
+        let half = self.recent_tracks.len().min(10).div_ceil(2);
 
-    pub(super) fn render_liked_songs_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pad_x = self.page_pad_x();
-        let queue = self.liked_tracks.clone();
         div()
             .w_full()
-            .px(px(pad_x))
-            .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(26.0))
+            .gap(px(36.0))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_end()
-                    .gap(px(26.0))
+                    .gap(px(18.0))
+                    .when_some(self.playlists.first(), |d, pl| {
+                        let pid = pl.id.clone();
+                        let vis = if pl.is_public { "public" } else { "private" };
+                        let sub = match self.playlist_counts.get(&pl.id) {
+                            Some(c) => format!("{}, {vis}", count(*c)),
+                            None => format!("Playlist, {vis}"),
+                        };
+                        d.child(
+                            card(
+                                "lib-feature-pl",
+                                self.render_playlist_art(pl, art, 14.0).into_any_element(),
+                                pl.name.clone(),
+                                sub,
+                            )
+                            .bg(color(BG_ALABASTER))
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                this.open_playlist(pid.clone(), cx);
+                            })),
+                        )
+                    })
                     .child(
-                        div()
-                            .rounded(px(22.0))
-                            .shadow(vec![make_shadow(BRAND_PRIMARY, 0.26, 8.0, 26.0)])
-                            .child(self.render_liked_art(172.0, 22.0, 56.0)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(color(BRAND_PRIMARY))
-                                    .child("COLLECTION"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_DISPLAY)
-                                    .text_size(px(36.0))
-                                    .line_height(px(40.0))
-                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child("Liked Songs"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child(format!("{} saved tracks", self.liked_tracks.len())),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(6.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        self.render_primary_btn(
-                                            "liked-play-all",
-                                            "Play All",
-                                            Some("icons/play.svg"),
-                                        )
-                                        .h(px(40.0))
-                                        .px(px(20.0))
-                                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                                            if let Some(first) = this.liked_tracks.first().cloned()
-                                            {
-                                                this.shuffle = false;
-                                                this.play_track(
-                                                    first,
-                                                    Some(this.liked_tracks.clone()),
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        self.render_secondary_btn(
-                                            "liked-shuffle-all",
-                                            "Shuffle",
-                                            Some("icons/shuffle.svg"),
-                                        )
-                                        .h(px(40.0))
-                                        .px(px(16.0))
-                                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                                            this.play_shuffled(this.liked_tracks.clone(), cx);
-                                        })),
-                                    ),
-                            ),
+                        card(
+                            "lib-feature-liked",
+                            self.render_liked_art(art, 14.0).into_any_element(),
+                            "Liked Songs".into(),
+                            if self.liked_tracks.is_empty() {
+                                "Nothing here yet. Tap the heart on any track to keep it.".into()
+                            } else {
+                                count(self.liked_tracks.len())
+                            },
+                        )
+                        .bg(color(BRAND_TINT))
+                        .on_click(cx.listener(|this, _ev, _win, cx| this.navigate(Page::LikedSongs, cx))),
                     ),
             )
-            .child(if self.liked_tracks.is_empty() {
-                div()
-                    .p(px(28.0))
-                    .rounded(px(16.0))
-                    .bg(color(BG_ALABASTER))
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
-                    .text_size(px(13.5))
-                    .text_color(color(TEXT_MUTED))
-                    .child("Right-click any track or tap the heart in the player to save it here.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(self.liked_tracks.iter().enumerate().map(|(i, t)| {
-                        self.render_track_row("liked", i, t.clone(), queue.clone(), None, cx)
-                    }))
-                    .into_any_element()
+            .when(self.playlists.len() > 1, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(self.render_section_heading("All", "playlists"))
+                        .child(div().flex().flex_row().flex_wrap().gap(px(20.0)).children(
+                            self.playlists.iter().enumerate().skip(1).map(|(i, pl)| {
+                                let pid = pl.id.clone();
+                                let sub = match self.playlist_counts.get(&pl.id) {
+                                    Some(c) => count(*c),
+                                    None => "Playlist".into(),
+                                };
+                                self.render_shelf_card(
+                                    format!("lib-all-pl-{i}"),
+                                    self.render_playlist_art(pl, card_w, 12.0),
+                                    pl.name.clone(),
+                                    sub,
+                                    card_w,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.open_playlist(pid.clone(), cx);
+                                }))
+                            }),
+                        )),
+                )
+            })
+            .when(half > 0, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(self.render_section_heading("Recently", "played"))
+                        .child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(14.0))
+                                .bg(color(BG_ALABASTER))
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.0))
+                                .children((0..2).map(|c| {
+                                    div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).children(
+                                        self.recent_tracks
+                                            .iter()
+                                            .take(10)
+                                            .enumerate()
+                                            .skip(c * half)
+                                            .take(half)
+                                            .map(|(i, t)| {
+                                                self.render_compact_track_cell(
+                                                    "lib-recent-cell",
+                                                    i,
+                                                    t.clone(),
+                                                    self.recent_tracks.clone(),
+                                                    cx,
+                                                )
+                                            }),
+                                    )
+                                })),
+                        ),
+                )
             })
     }
 
-    // ─── Page 5: Dedicated Playlist Page (2×2 Mosaic + Full-Width Responsive!) ──
-
-    pub(super) fn render_playlist_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.playlist_loading {
-            return div()
-                .w_full()
-                .py(px(80.0))
+    /// Header shared by playlists and liked songs: cover ringed in the panel colour over the band.
+    fn render_collection_header(&self, art: gpui::Div, stops: [u32; 4], title: String, meta: gpui::AnyElement) -> gpui::Div {
+        div().relative().w_full().child(self.render_woven_band(stops)).child(
+            div()
+                .relative()
+                .px(px(self.page_pad_x()))
+                .pt(px(76.0))
                 .flex()
-                .justify_center()
-                .text_size(px(14.0))
-                .text_color(color(TEXT_MUTED))
-                .child("Loading playlist...")
-                .into_any_element();
-        }
-        let Some(pl) = &self.active_playlist else {
-            return div()
-                .w_full()
-                .py(px(80.0))
-                .flex()
-                .justify_center()
-                .text_size(px(14.0))
-                .text_color(color(TEXT_MUTED))
-                .child("Playlist not found.")
-                .into_any_element();
-        };
+                .flex_row()
+                .items_end()
+                .gap(px(22.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(5.0))
+                        .rounded(px(16.0))
+                        .bg(color(BG_WHITE))
+                        .shadow(vec![make_shadow(0x111114, 0.20, 12.0, 32.0)])
+                        .child(art),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pb(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .font_family(FONT_DISPLAY)
+                                .text_size(px(if title.chars().count() > 18 { 44.0 } else { 68.0 }))
+                                .line_height(px(76.0))
+                                .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(meta),
+                ),
+        )
+    }
 
-        let pad_x = self.page_pad_x();
-        let queue: Vec<ApiTrack> = self
-            .active_playlist_items
-            .iter()
-            .map(|i| i.track.clone())
-            .collect();
-        let pid_del = pl.id.clone();
+    /// Search field that filters the open playlist.
+    fn render_playlist_filter(&self) -> gpui::Div {
+        div()
+            .w(px(240.0))
+            .h(px(40.0))
+            .px(px(12.0))
+            .rounded(px(10.0))
+            .bg(color(BG_SUBTLE))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(svg().path("icons/search.svg").size(px(15.0)).text_color(color(TEXT_MUTED)))
+            .child(div().flex_1().min_w_0().child(self.playlist_search_input.clone()))
+    }
 
+    // ─── Page 4: Liked Songs Dedicated Page (Full-Width Responsive!) ────────────
+
+    pub(super) fn render_liked_songs_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let queue = self.liked_tracks.clone();
+        let n = queue.len();
+        let rows = queue.iter().cloned().map(|t| (t, None)).collect();
+        let actions = div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(
+                self.render_primary_btn("liked-play-all", "Play all", Some("icons/play.svg"))
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        if let Some(first) = this.liked_tracks.first().cloned() {
+                            this.shuffle = false;
+                            this.play_track(first, Some(this.liked_tracks.clone()), cx);
+                        }
+                    })),
+            )
+            .child(
+                self.render_icon_btn("liked-shuffle-all", "icons/shuffle.svg", "Shuffle")
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.play_shuffled(this.liked_tracks.clone(), cx);
+                    })),
+            );
+        let meta = div()
+            .text_size(px(14.0))
+            .text_color(color(TEXT_SECONDARY))
+            .child(format!("{n} saved track{}", if n == 1 { "" } else { "s" }))
+            .into_any_element();
         div()
             .w_full()
-            .px(px(pad_x))
-            .py(px(28.0))
             .flex()
             .flex_col()
-            .gap(px(26.0))
+            .child(self.render_collection_header(
+                self.render_liked_art(196.0, 12.0),
+                [current_accent_rgb(); 4],
+                "Liked Songs".into(),
+                meta,
+            ))
+            .child(self.render_collection_body(
+                "liked",
+                actions,
+                rows,
+                queue,
+                "Right-click any track or tap the heart in the player to save it here.",
+                cx,
+            ))
+    }
+
+    /// Actions, filter field and the track list on its soft grey block.
+    fn render_collection_body(
+        &self,
+        id: &'static str,
+        actions: gpui::Div,
+        rows: Vec<(ApiTrack, Option<String>)>,
+        queue: Vec<ApiTrack>,
+        empty: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let query = self.playlist_search_input.read(cx).value().trim().to_string();
+        let needle = query.to_lowercase();
+        let had_rows = !rows.is_empty();
+        let shown: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (t, _))| {
+                needle.is_empty()
+                    || t.title.to_lowercase().contains(&needle)
+                    || t.artists.iter().any(|a| a.to_lowercase().contains(&needle))
+                    || t.album.as_deref().is_some_and(|a| a.to_lowercase().contains(&needle))
+            })
+            .collect();
+        div()
+            .px(px(self.page_pad_x()))
+            .pt(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap(px(26.0))
-                    .child(
-                        div()
-                            .rounded(px(22.0))
-                            .shadow(vec![make_shadow(0x111114, 0.14, 8.0, 26.0)])
-                            .child(self.render_playlist_art(pl, 172.0, 22.0)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(color(BRAND_PRIMARY))
-                                            .child("PLAYLIST"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("pl-toggle-vis")
-                                            .px(px(10.0))
-                                            .py(px(2.0))
-                                            .rounded_full()
-                                            .bg(color(BG_SUBTLE))
-                                            .hover(|s| s.bg(color(BG_HOVER)))
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(color(TEXT_SECONDARY))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.toggle_active_playlist_public(cx);
-                                            }))
-                                            .child(if pl.is_public { "Public" } else { "Private" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .font_family(FONT_DISPLAY)
-                                    .text_size(px(34.0))
-                                    .line_height(px(38.0))
-                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
-                                    .text_color(color(TEXT_PRIMARY))
-                                    .child(pl.name.clone()),
-                            )
-                            .when_some(pl.description.clone().filter(|s| !s.is_empty()), |d, desc| {
-                                d.child(
-                                    div()
-                                        .w_full()
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .text_size(px(13.5))
-                                        .text_color(color(TEXT_SECONDARY))
-                                        .child(desc),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(TEXT_MUTED))
-                                    .child(format!(
-                                        "{} track{}",
-                                        self.active_playlist_items.len(),
-                                        if self.active_playlist_items.len() == 1 {
-                                            ""
-                                        } else {
-                                            "s"
-                                        }
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(6.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        self.render_primary_btn(
-                                            "pl-play-all",
-                                            "Play All",
-                                            Some("icons/play.svg"),
-                                        )
-                                        .h(px(40.0))
-                                        .px(px(20.0))
-                                        .on_click(cx.listener({
-                                            let q = queue.clone();
-                                            move |this, _ev, _win, cx| {
-                                                if let Some(first) = q.first().cloned() {
-                                                    this.shuffle = false;
-                                                    this.play_track(first, Some(q.clone()), cx);
-                                                }
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        self.render_secondary_btn(
-                                            "pl-shuffle-all",
-                                            "Shuffle",
-                                            Some("icons/shuffle.svg"),
-                                        )
-                                        .h(px(40.0))
-                                        .px(px(16.0))
-                                        .on_click(cx.listener({
-                                            let q = queue.clone();
-                                            move |this, _ev, _win, cx| {
-                                                this.play_shuffled(q.clone(), cx);
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        self.render_secondary_btn(
-                                            "pl-delete",
-                                            "Delete",
-                                            Some("icons/trash.svg"),
-                                        )
-                                        .h(px(40.0))
-                                        .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                            this.delete_active_playlist(pid_del.clone(), cx);
-                                        })),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(if self.active_playlist_items.is_empty() {
-                div()
-                    .p(px(28.0))
-                    .rounded(px(16.0))
-                    .bg(color(BG_ALABASTER))
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .text_color(color(TEXT_SECONDARY))
-                            .child("This playlist is empty. Right-click any track to add it here."),
-                    )
-                    .child(
-                        self.render_secondary_btn(
-                            "pl-empty-search",
-                            "Explore Search",
-                            Some("icons/search.svg"),
-                        )
-                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                            this.navigate(Page::Search, cx);
-                        })),
-                    )
-                    .into_any_element()
+                    .gap(px(12.0))
+                    .child(actions)
+                    .when(had_rows, |d| d.child(self.render_playlist_filter())),
+            )
+            .child(if shown.is_empty() {
+                div()
+                    .p(px(28.0))
+                    .rounded(px(14.0))
+                    .bg(color(BG_ALABASTER))
+                    .text_size(px(14.0))
+                    .text_color(color(TEXT_SECONDARY))
+                    .child(if had_rows {
+                        format!("No track matches “{query}”.")
+                    } else {
+                        empty.to_string()
+                    })
             } else {
                 div()
+                    .p(px(6.0))
+                    .rounded(px(14.0))
+                    .bg(color(BG_ALABASTER))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .children(self.active_playlist_items.iter().enumerate().map(|(i, item)| {
-                        self.render_track_row(
-                            "pl-item",
-                            i,
-                            item.track.clone(),
-                            queue.clone(),
-                            Some(item.id.clone()),
-                            cx,
-                        )
-                    }))
-                    .into_any_element()
+                    .children(
+                        shown
+                            .into_iter()
+                            .map(|(i, (t, item))| self.render_track_row(id, i, t, queue.clone(), item, cx)),
+                    )
             })
+    }
+
+    // ─── Page 5: Playlist ───────────────────────────────────────────────────────
+
+    pub(super) fn render_playlist_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let notice = |t: &'static str| {
+            div()
+                .w_full()
+                .py(px(120.0))
+                .flex()
+                .justify_center()
+                .text_size(px(14.0))
+                .text_color(color(TEXT_MUTED))
+                .child(t)
+                .into_any_element()
+        };
+        if self.playlist_loading {
+            return notice("Loading playlist...");
+        }
+        let Some(pl) = &self.active_playlist else {
+            return notice("Playlist not found.");
+        };
+
+        let queue: Vec<ApiTrack> = self.active_playlist_items.iter().map(|i| i.track.clone()).collect();
+        let rows = self
+            .active_playlist_items
+            .iter()
+            .map(|i| (i.track.clone(), Some(i.id.clone())))
+            .collect();
+        let n = queue.len();
+        let urls = self.playlist_covers.get(&pl.id).cloned().unwrap_or_default();
+        let (q_play, q_shuf, q_add, pid_del) = (queue.clone(), queue.clone(), queue.clone(), pl.id.clone());
+
+        let meta = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .when_some(pl.description.clone().filter(|s| !s.is_empty()), |d, desc| {
+                d.child(
+                    div()
+                        .w_full()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(14.0))
+                        .text_color(color(TEXT_SECONDARY))
+                        .child(desc),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .text_size(px(14.0))
+                    .text_color(color(TEXT_SECONDARY))
+                    .child(
+                        div()
+                            .id("pl-toggle-vis")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(color(ACCENT_INK)).underline())
+                            .on_click(cx.listener(|this, _ev, _win, cx| {
+                                this.toggle_active_playlist_public(cx);
+                            }))
+                            .child(if pl.is_public { "Public playlist" } else { "Private playlist" }),
+                    )
+                    .child(format!(", {n} track{}", if n == 1 { "" } else { "s" })),
+            )
+            .into_any_element();
+
+        let actions = div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(
+                self.render_primary_btn("pl-play-all", "Play all", Some("icons/play.svg"))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        if let Some(first) = q_play.first().cloned() {
+                            this.shuffle = false;
+                            this.play_track(first, Some(q_play.clone()), cx);
+                        }
+                    })),
+            )
+            .child(
+                self.render_icon_btn("pl-shuffle-all", "icons/shuffle.svg", "Shuffle")
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.play_shuffled(q_shuf.clone(), cx);
+                    })),
+            )
+            .child(
+                self.render_icon_btn("pl-queue-all", "icons/list-plus.svg", "Add to queue")
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        if q_add.is_empty() {
+                            return;
+                        }
+                        this.queue.extend(q_add.iter().cloned());
+                        this.show_toast(format!("{} tracks added to the queue", q_add.len()), false, cx);
+                    })),
+            )
+            .child(
+                self.render_icon_btn("pl-delete", "icons/trash.svg", "Delete playlist")
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.delete_active_playlist(pid_del.clone(), cx);
+                    })),
+            );
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.render_collection_header(
+                self.render_playlist_art(pl, 196.0, 12.0),
+                self.cover_stops(&pl.id, &urls),
+                pl.name.clone(),
+                meta,
+            ))
+            .child(self.render_collection_body(
+                "pl-item",
+                actions,
+                rows,
+                queue,
+                "This playlist is empty. Right-click any track to add it here.",
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -889,7 +928,7 @@ impl HomeView {
     pub(super) fn render_import_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w_full()
-            .max_w(px(680.0))
+            .max_w(px(760.0))
             .mx_auto()
             .px(px(32.0))
             .py(px(32.0))
@@ -901,20 +940,7 @@ impl HomeView {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(color(BRAND_PRIMARY))
-                            .child("PLAYLIST IMPORTER"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(26.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(color(TEXT_PRIMARY))
-                            .child("Import from anywhere"),
-                    )
+                    .child(self.render_page_title("Import from", "anywhere"))
                     .child(
                         div()
                             .text_size(px(13.5))
@@ -925,10 +951,8 @@ impl HomeView {
             .child(
                 div()
                     .p(px(22.0))
-                    .rounded(px(18.0))
+                    .rounded(px(14.0))
                     .bg(color(BG_ALABASTER))
-                    .border_1()
-                    .border_color(color(BORDER_SUBTLE))
                     .flex()
                     .flex_col()
                     .gap(px(14.0))

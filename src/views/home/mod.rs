@@ -3,18 +3,21 @@ mod discovery_pages;
 mod library_pages;
 mod lyrics_view;
 mod playback;
+mod shell;
 mod state;
 mod tools_tray;
 mod wrapped_settings;
 
 use gpui::{
-    Animation, AnimationExt, AppContext, Bounds, Context, ElementId, Entity, EventEmitter, Image,
+    Animation, AnimationExt, AppContext, Bounds, Context, ElementId, Entity, EventEmitter, FocusHandle, Image,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement, Pixels, Render, SpringAnimation, SpringConfig,
+    ObjectFit, ParentElement, Pixels, Render, SpringAnimation, SpringConfig, Subscription,
     StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, img,
     linear_color_stop, linear_gradient, prelude::FluentBuilder, px, svg,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,10 +30,9 @@ use crate::components::text_input::TextInput;
 use crate::components::titlebar::WindowChrome;
 use crate::media_controls::{SystemMediaAction, SystemMediaBridge};
 use crate::theme::{
-    BG_ALABASTER, BG_HOVER, BG_SUBTLE, BG_WHITE, BORDER_DEFAULT, BORDER_SUBTLE, BRAND_HOVER,
+    BG_ALABASTER, BG_FRAME, BG_HOVER, BG_SUBTLE, BG_WHITE, BORDER_DEFAULT, BORDER_SUBTLE, BRAND_HOVER,
     BRAND_PEACH, BRAND_PRIMARY, BRAND_TINT, DANGER, FONT_DISPLAY, FONT_UI, SUCCESS, TEXT_MUTED,
-    TEXT_ON_BRAND, TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha, make_inset_shadow,
-    make_shadow,
+    TEXT_ON_BRAND, TEXT_PRIMARY, TEXT_SECONDARY, color, color_alpha, make_shadow,
 };
 use crate::views::visual_lyrics::{self, VisualLyricsMode};
 use crate::youtube::{
@@ -86,18 +88,6 @@ enum SearchTab {
     Playlists,
 }
 
-impl SearchTab {
-    fn index(self) -> usize {
-        match self {
-            SearchTab::All => 0,
-            SearchTab::Songs => 1,
-            SearchTab::Artists => 2,
-            SearchTab::Albums => 3,
-            SearchTab::Playlists => 4,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
     Account,
@@ -123,17 +113,6 @@ enum LibraryFilter {
     Playlists,
     Liked,
     Recent,
-}
-
-impl LibraryFilter {
-    fn index(self) -> usize {
-        match self {
-            LibraryFilter::All => 0,
-            LibraryFilter::Playlists => 1,
-            LibraryFilter::Liked => 2,
-            LibraryFilter::Recent => 3,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +333,14 @@ pub struct HomeView {
     // Responsive viewport tracking (for fullscreen / high-res scaling)
     viewport_w: f32,
     viewport_h: f32,
+
+    playlist_search_input: Entity<TextInput>,
+    mix_cache: RefCell<Option<(u64, Rc<Vec<shell::DailyMix>>)>>,
+    stops_cache: RefCell<HashMap<String, [u32; 4]>>,
+    _shortcuts: Subscription,
+    /// Holds the keyboard whenever no text field does, so Space can play and pause.
+    focus_handle: FocusHandle,
+    _focus_lost: Option<Subscription>,
 }
 
 #[derive(Clone, Copy)]
@@ -392,10 +379,28 @@ impl HomeView {
             TextInput::new(
                 "search-input",
                 "",
-                "Search songs, artists, albums...",
+                "Songs, artists, albums",
                 false,
                 cx,
             )
+            .bare()
+        });
+        let playlist_search_input = cx.new(|cx| {
+            TextInput::new("playlist-search", "", "Search in playlist", false, cx).bare()
+        });
+        cx.observe(&playlist_search_input, |_, _, cx| cx.notify()).detach();
+        let _shortcuts = cx.observe_keystrokes(|this, ev, window, cx| {
+            let k = &ev.keystroke;
+            if k.key == "k" && (k.modifiers.control || k.modifiers.platform) {
+                if this.page == Page::Settings {
+                    this.close_settings(cx);
+                }
+                this.set_lyrics_open(false, cx);
+                this.set_visual_open(false, cx);
+                this.search_input.update(cx, |i, cx| i.focus(window, cx));
+            } else if k.key == "escape" && this.page == Page::Settings {
+                this.close_settings(cx);
+            }
         });
         let new_playlist_input =
             cx.new(|cx| TextInput::new("new-pl-input", "", "Give your playlist a name...", false, cx));
@@ -597,6 +602,12 @@ impl HomeView {
             vol_hover: false,
             viewport_w: 1160.0,
             viewport_h: 740.0,
+            playlist_search_input,
+            mix_cache: RefCell::new(None),
+            stops_cache: RefCell::new(HashMap::new()),
+            _shortcuts,
+            focus_handle: cx.focus_handle(),
+            _focus_lost: None,
         };
 
         this.ensure_user_avatar_loaded(cx);
@@ -635,6 +646,13 @@ impl Render for HomeView {
             self.media_bridge = Some(SystemMediaBridge::new(hwnd));
             self.sync_system_media();
         }
+        if self._focus_lost.is_none() {
+            // A field that disappears while focused hands the keyboard back to the page.
+            self._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            }));
+            cx.defer_in(window, |this, window, cx| window.focus(&this.focus_handle, cx));
+        }
         let vp = window.viewport_size();
         let vw: f32 = vp.width.into();
         let vh: f32 = vp.height.into();
@@ -642,7 +660,9 @@ impl Render for HomeView {
             self.viewport_w = vw;
             self.viewport_h = vh;
         }
+        crate::art::set_scale(window.scale_factor());
         let page_rev = self.page_anim_rev;
+        let settings_open = self.page == Page::Settings;
 
         div()
             .relative()
@@ -651,6 +671,22 @@ impl Render for HomeView {
             .bg(color(BG_WHITE))
             .flex()
             .flex_col()
+            .track_focus(&self.focus_handle)
+            // Any click leaves the current text field; a click on a field focuses it right after.
+            .capture_any_mouse_down(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            }))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "space"
+                    && !ev.keystroke.modifiers.modified()
+                    && this.focus_handle.is_focused(window)
+                {
+                    if !ev.is_held {
+                        this.toggle_play_pause(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
                 if this.seeking {
                     this.seek_from_mouse_x(ev.position.x, cx);
@@ -695,85 +731,81 @@ impl Render for HomeView {
                 div()
                     .size_full()
                     .flex()
-                    .flex_col()
-                    .bg(color(BG_WHITE))
-                    .child(self.render_top_bar(false, cx))
+                    .flex_row()
+                    .bg(color(BG_FRAME))
+                    .child(self.render_rail(cx))
                     .child(
                         div()
                             .flex_1()
-                            .min_h_0()
-                            .w_full()
+                            .min_w_0()
+                            .h_full()
                             .flex()
-                            .flex_row()
-                            .overflow_hidden()
+                            .flex_col()
+                            .child(self.render_frame_bar(window, cx))
                             .child(
                                 div()
-                                    .id("main-content-scroll")
+                                    .relative()
                                     .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .overflow_y_scroll()
+                                    .min_h_0()
+                                    .mr(px(shell::FRAME_PAD))
+                                    .mb(px(shell::FRAME_PAD))
+                                    .overflow_hidden()
                                     .bg(color(BG_WHITE))
+                                    .flex()
+                                    .flex_row()
                                     .child(
                                         div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_shrink_0()
-                                            .child(match self.page {
-                                                Page::Home => {
-                                                    self.render_home_page(cx).into_any_element()
-                                                }
-                                                Page::Search => {
-                                                    self.render_search_page(cx).into_any_element()
-                                                }
-                                                Page::Artist(_) => {
-                                                    self.render_artist_page(cx).into_any_element()
-                                                }
-                                                Page::Album(_) => self
-                                                    .render_collection_page(true, cx)
-                                                    .into_any_element(),
-                                                Page::ExternalPlaylist(_) => self
-                                                    .render_collection_page(false, cx)
-                                                    .into_any_element(),
-                                                Page::Library => {
-                                                    self.render_library_page(cx).into_any_element()
-                                                }
-                                                Page::LikedSongs => self
-                                                    .render_liked_songs_page(cx)
-                                                    .into_any_element(),
-                                                Page::Playlist(_) => {
-                                                    self.render_playlist_page(cx).into_any_element()
-                                                }
-                                                Page::Import => {
-                                                    self.render_import_page(cx).into_any_element()
-                                                }
-                                                Page::Wrapped => {
-                                                    self.render_wrapped_page(cx).into_any_element()
-                                                }
-                                                Page::Settings => {
-                                                    self.render_settings_page(cx).into_any_element()
-                                                }
-                                            })
-                                            // Smooth GPU page transition animation on every navigation!
-                                            .with_animation(
-                                                ElementId::Name(
-                                                    format!("page-enter-{page_rev}").into(),
-                                                ),
-                                                Animation::new(Duration::from_millis(210)),
-                                                |el, delta| {
-                                                    let ease = 1.0 - (1.0 - delta).powi(3);
-                                                    el.opacity(ease)
-                                                        .pt(px((1.0 - ease) * 10.0))
-                                                },
+                                            .id("main-content-scroll")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .overflow_y_scroll()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_shrink_0()
+                                                    .pb(px(shell::DOCK_CLEARANCE))
+                                                    .child(self.render_current_page(cx))
+                                                    .with_animation(
+                                                        ElementId::Name(
+                                                            format!("page-enter-{page_rev}").into(),
+                                                        ),
+                                                        Animation::new(Duration::from_millis(if settings_open {
+                                                            1
+                                                        } else {
+                                                            210
+                                                        })),
+                                                        |el, delta| el.opacity(1.0 - (1.0 - delta).powi(3)),
+                                                    ),
                                             ),
+                                    )
+                                    .when(self.queue_open, |d| d.child(self.render_queue_drawer(cx)))
+                                    // Lets the page dissolve under the dock instead of showing below it.
+                                    .child(
+                                        div().absolute().left_0().right_0().bottom_0().h(px(72.0)).bg(linear_gradient(
+                                            0.0,
+                                            linear_color_stop(color(BG_WHITE), 0.35),
+                                            linear_color_stop(gpui::Hsla::from(color(BG_WHITE)).opacity(0.0), 1.0),
+                                        )),
+                                    )
+                                    .child(self.render_panel_corners())
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(shell::FRAME_PAD))
+                                            .right(px(shell::FRAME_PAD))
+                                            .bottom(px(shell::FRAME_PAD))
+                                            .occlude()
+                                            .child(self.render_player_bar(cx)),
                                     ),
-                            )
-                            // Slide-in Up Next / Queue Drawer!
-                            .when(self.queue_open, |d| d.child(self.render_queue_drawer(cx))),
+                            ),
                     )
-                    .child(self.render_player_bar(cx))
                     .into_any_element()
+            })
+            .when(settings_open && !self.lyrics_open && !self.visual_open, |d| {
+                d.child(self.render_settings_modal(cx))
             })
             // Windows-Style Studio Tools Tray Popover (Speed, Pitch, Reverb & Future Tools)
             .when(self.tray_open && !self.lyrics_open && !self.visual_open, |d| {
@@ -806,11 +838,11 @@ impl Render for HomeView {
                         div()
                             .id("update-avail-popup")
                             .absolute()
-                            .bottom(px(98.0))
+                            .bottom(px(112.0))
                             .right(px(24.0))
                             .w(px(368.0))
                             .p(px(18.0))
-                            .rounded(px(18.0))
+                            .rounded(px(14.0))
                             .bg(color(BG_WHITE))
                             .border_1()
                             .border_color(color(BRAND_PRIMARY))
@@ -954,11 +986,11 @@ impl Render for HomeView {
                     div()
                         .id("yt-skip-popup")
                         .absolute()
-                        .bottom(px(98.0))
+                        .bottom(px(112.0))
                         .right(px(24.0))
                         .w(px(360.0))
                         .p(px(18.0))
-                        .rounded(px(18.0))
+                        .rounded(px(14.0))
                         .bg(color(BG_WHITE))
                         .border_1()
                         .border_color(color(BORDER_DEFAULT))
@@ -1092,7 +1124,7 @@ impl Render for HomeView {
                             |el, delta| {
                                 let ease = 1.0 - (1.0 - delta).powi(3);
                                 el.opacity(ease)
-                                    .bottom(px(98.0 - (1.0 - ease) * 18.0))
+                                    .bottom(px(112.0 - (1.0 - ease) * 18.0))
                             },
                         ),
                 )
@@ -1102,7 +1134,7 @@ impl Render for HomeView {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(94.0))
+                        .bottom(px(112.0))
                         .right(px(24.0))
                         .px(px(16.0))
                         .py(px(10.0))
@@ -1136,5 +1168,22 @@ impl Render for HomeView {
                         ),
                 )
             })
+    }
+}
+
+impl HomeView {
+    fn render_current_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match self.visible_page() {
+            Page::Home | Page::Settings => self.render_home_page(cx).into_any_element(),
+            Page::Search => self.render_search_page(cx).into_any_element(),
+            Page::Artist(_) => self.render_artist_page(cx).into_any_element(),
+            Page::Album(_) => self.render_collection_page(true, cx).into_any_element(),
+            Page::ExternalPlaylist(_) => self.render_collection_page(false, cx).into_any_element(),
+            Page::Library => self.render_library_page(cx).into_any_element(),
+            Page::LikedSongs => self.render_liked_songs_page(cx).into_any_element(),
+            Page::Playlist(_) => self.render_playlist_page(cx).into_any_element(),
+            Page::Import => self.render_import_page(cx).into_any_element(),
+            Page::Wrapped => self.render_wrapped_page(cx).into_any_element(),
+        }
     }
 }
