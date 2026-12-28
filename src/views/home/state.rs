@@ -655,9 +655,16 @@ impl HomeView {
 
     pub(super) fn apply_page(&mut self, target: Page, cx: &mut Context<Self>) {
         self.page = target.clone();
-        self.page_anim_rev = self.page_anim_rev.wrapping_add(1);
+        // The settings window opens over a page that stays as it is.
+        let under = self.visible_page().clone();
+        if self.shown_page.as_ref() != Some(&under) {
+            self.shown_page = Some(under);
+            self.page_anim_rev = self.page_anim_rev.wrapping_add(1);
+            self.hover_card = None;
+        }
         self.playlist_search_input.update(cx, |i, cx| i.clear(cx));
         match target {
+            Page::Home => self.refresh_daily(cx),
             Page::Wrapped if self.wrapped_data.is_none() => {
                 self.load_wrapped(self.wrapped_period, cx);
             }
@@ -781,73 +788,45 @@ impl HomeView {
 
     pub(super) fn load_initial_data(&mut self, cx: &mut Context<Self>) {
         let token = self.token.clone();
+        self.taste_log = crate::mixes::load_log(&self.user.id);
+        self.daily = crate::mixes::load_daily(&self.user.id);
+        self.mixes_tried = None;
         let task = cx.background_executor().spawn(async move {
             let playlists = api::fetch_playlists(&token).unwrap_or_default();
             let likes = api::fetch_likes(&token).unwrap_or_default();
             let history = api::fetch_history(&token).unwrap_or_default();
-            let mut recs = api::fetch_recommendations(&token).unwrap_or_default();
+            let recs = api::fetch_recommendations(&token).unwrap_or_default();
 
             // Preload first 4 unique cover URLs + track counts for every playlist (Spotify-style 2×2 mosaics!)
             let mut pl_covers_map: HashMap<String, Vec<String>> = HashMap::new();
             let mut pl_counts_map: HashMap<String, usize> = HashMap::new();
-            for pl in playlists.iter().take(12) {
-                if let Ok((_, items)) = api::fetch_playlist_detail(&token, &pl.id) {
-                    pl_counts_map.insert(pl.id.clone(), items.len());
-                    let mut uniq: Vec<String> = Vec::new();
-                    for item in &items {
-                        if let Some(u) = &item.track.cover_url {
-                            if !u.is_empty() && !uniq.contains(u) {
-                                uniq.push(u.clone());
-                                if uniq.len() >= 4 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    pl_covers_map.insert(pl.id.clone(), uniq);
-                }
-            }
-
-            // Genuine ML recommendations via YouTube Music Radio (RDAMVM) seeded from the user's
-            // ACTUAL most recent or liked track — ZERO hardcoded fake artist queries!
-            let mut radio_vids: Vec<(String, String)> = Vec::new();
-            if recs.len() < 12 {
-                let seed_track = history.first().cloned().or_else(|| {
-                    likes.first().map(|l| ApiTrack {
-                        id: l.target_id.clone(),
-                        title: l
-                            .metadata
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        artists: l
-                            .metadata
-                            .get("artists")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|x| x.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                        album: None,
-                        duration_ms: 0,
-                        cover_url: None,
+            let mut pl_tracks: Vec<ApiTrack> = Vec::new();
+            let details: Vec<_> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = playlists
+                    .iter()
+                    .take(12)
+                    .map(|pl| {
+                        let token = &token;
+                        (pl, scope.spawn(move || api::fetch_playlist_detail(token, &pl.id)))
                     })
-                });
-                if let Some(seed) = seed_track.filter(|t| !t.title.is_empty()) {
-                    if let Ok(seed_vid) = youtube::find_youtube_video_id(&seed) {
-                        if let Ok(radio_items) = youtube::fetch_radio_tracks(&seed_vid, 18) {
-                            for (vid, t) in radio_items {
-                                if !recs.iter().any(|r| r.id == t.id) {
-                                    radio_vids.push((t.id.clone(), vid));
-                                    recs.push(t);
-                                }
+                    .collect();
+                jobs.into_iter().filter_map(|(pl, job)| Some((pl, job.join().ok()?.ok()?))).collect()
+            });
+            for (pl, (_, items)) in details {
+                pl_tracks.extend(items.iter().map(|i| i.track.clone()));
+                pl_counts_map.insert(pl.id.clone(), items.len());
+                let mut uniq: Vec<String> = Vec::new();
+                for item in &items {
+                    if let Some(u) = &item.track.cover_url {
+                        if !u.is_empty() && !uniq.contains(u) {
+                            uniq.push(u.clone());
+                            if uniq.len() >= 4 {
+                                break;
                             }
                         }
                     }
                 }
+                pl_covers_map.insert(pl.id.clone(), uniq);
             }
 
             let accounts = api::fetch_oauth_accounts(&token).unwrap_or_default();
@@ -859,7 +838,7 @@ impl HomeView {
                 likes,
                 history,
                 recs,
-                radio_vids,
+                pl_tracks,
                 accounts,
                 devices,
             )
@@ -873,14 +852,11 @@ impl HomeView {
                 likes,
                 history,
                 recs,
-                radio_vids,
+                pl_tracks,
                 accounts,
                 devices,
             ) = task.await;
             let _ = this.update(cx, |view, cx| {
-                for (tid, vid) in radio_vids {
-                    view.video_id_cache.insert(tid, vid);
-                }
                 let mut all_pl_urls: Vec<String> =
                     playlists.iter().filter_map(|p| p.cover_url.clone()).collect();
                 for urls in pl_covers_map.values() {
@@ -939,7 +915,10 @@ impl HomeView {
                 }
 
                 // Deduplicate Recently Played so the same song never repeats 150 times!
-                view.recent_tracks = Self::dedup_tracks(history);
+                view.recent_tracks = Self::dedup_tracks(history.clone());
+                view.recent_tracks.truncate(50);
+                view.play_history = history;
+                view.playlist_tracks = pl_tracks;
                 view.recommendations = Self::dedup_tracks(recs);
                 view.oauth_accounts = accounts;
                 view.connect_devices = devices;
@@ -974,6 +953,8 @@ impl HomeView {
                         };
                     }
                 }
+                view.refresh_picks(cx);
+                view.refresh_daily(cx);
                 cx.emit(HomeViewEvent::InitialDataLoaded);
                 cx.notify();
             });
@@ -1214,6 +1195,8 @@ impl HomeView {
                 let now = Instant::now();
                 let dt_s = now.duration_since(view.last_tick).as_secs_f32().clamp(0.001, 0.05);
                 let dt_ms = (dt_s as f64) * 1000.0;
+                let real_s = now.duration_since(view.last_tick).as_secs_f32().min(2.0);
+                view.count_listening(real_s, cx);
                 view.last_tick = now;
 
                 if view.lyrics_open || view.visual_open || view.is_playing {
@@ -1381,6 +1364,7 @@ impl HomeView {
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         let text = msg.into();
         self.toast = Some((text.clone(), is_error));
+        self.toast_rev = self.toast_rev.wrapping_add(1);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;

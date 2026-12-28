@@ -55,11 +55,16 @@ struct ApiErrorBody {
     error: serde_json::Value,
 }
 
-fn session_file_path() -> Option<PathBuf> {
+/// Where Loom keeps its files on this computer.
+pub fn data_dir() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)?;
-    Some(home.join(".loom-desktop").join("session.json"))
+    Some(home.join(".loom-desktop"))
+}
+
+fn session_file_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("session.json"))
 }
 
 pub fn load_session() -> Option<StoredSession> {
@@ -577,7 +582,7 @@ pub fn unlike_track(token: &str, track_id: &str) -> Result<(), String> {
 }
 
 pub fn fetch_history(token: &str) -> Result<Vec<ApiTrack>, String> {
-    let url = format!("{DEFAULT_API_URL}/me/history?limit=20");
+    let url = format!("{DEFAULT_API_URL}/me/history?limit=100");
     let mut res = agent()
         .get(&url)
         .header("Authorization", &format!("Bearer {token}"))

@@ -2997,7 +2997,7 @@ mod tests {
                 duration_ms: dur,
                 cover_url: None,
             };
-            let (vid, resolved, bytes) =
+            let (vid, resolved, bytes, _) =
                 resolve_track_audio_with_fallback(&track, None, "high")
                     .expect("should resolve & download audio with fallback");
             let mut source = crate::audio::SymphoniaSource::from_bytes(bytes.clone())

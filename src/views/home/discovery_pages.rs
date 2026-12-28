@@ -1,6 +1,7 @@
 use super::*;
 use crate::art::{Tint, woven};
 use crate::theme::{ACCENT_DISPLAY, ACCENT_INK, current_accent_rgb};
+use std::rc::Rc;
 
 impl HomeView {
     // ─── Page 1: Full-Width Editorial Home Studio ───────────────────────────────
@@ -19,26 +20,27 @@ impl HomeView {
         let pad_x = self.page_pad_x();
         let usable = self.content_width() - pad_x * 2.0;
         let cols = if usable >= 1180.0 { 3usize } else { 2usize };
-        let mixes = self.daily_mixes();
         let mix_w = ((usable - 14.0 * 4.0) / 5.0).clamp(132.0, 240.0).floor();
 
-        let mut picks: Vec<ApiTrack> = Vec::new();
-        for t in self.recommendations.iter().chain(&self.recent_tracks) {
-            if !picks.iter().any(|x| x.id == t.id) {
-                picks.push(t.clone());
-            }
-        }
-        let shown = picks.len().min(cols * 3);
+        let mixes = &self.daily.mixes;
+        let picks: Vec<ApiTrack> = self.picks.iter().map(|p| p.track.clone()).collect();
+        let shown = picks.len().min(cols * 4);
         let per_col = shown.div_ceil(cols).max(1);
-        let subtitle = match self
-            .recent_tracks
-            .first()
-            .or_else(|| self.recommendations.first())
-            .and_then(|t| t.artists.first())
-        {
-            Some(a) => format!("Tuned around {a} and your recent sessions."),
-            None => "Search for a few songs you love and your mix takes shape here.".to_string(),
-        };
+        // Discoveries that are not already among the quick picks above.
+        let mut more: Vec<ApiTrack> = self
+            .daily
+            .fresh
+            .iter()
+            .map(|f| &f.track)
+            .filter(|t| !picks.iter().any(|p| p.id == t.id))
+            .take(16)
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            more = self.recommendations.clone();
+        }
+        let subtitle = self.home_subtitle();
+        let (mixes_rev, picks_rev) = (self.mixes_rev, self.picks_rev);
         let title = |t: String, c: u32| {
             div()
                 .font_family(FONT_DISPLAY)
@@ -67,7 +69,15 @@ impl HomeView {
                             .top_0()
                             .right_0()
                             .w(px(945.0))
-                            .h(px(360.0)),
+                            .h(px(360.0))
+                            .with_animation(
+                                "hero-in",
+                                Animation::new(Duration::from_millis(900)),
+                                |el, t| {
+                                    let ease = 1.0 - (1.0 - t).powi(4);
+                                    el.opacity(ease).right(px((ease - 1.0) * 90.0))
+                                },
+                            ),
                     )
                     .child(
                         div()
@@ -78,18 +88,22 @@ impl HomeView {
                             .flex()
                             .flex_col()
                             .items_start()
-                            .child(title("Your mix,".into(), TEXT_PRIMARY))
-                            .child(title(name, ACCENT_DISPLAY))
-                            .child(
+                            .child(motion::rise("hero-1", 0, title("Your mix,".into(), TEXT_PRIMARY)))
+                            .child(motion::rise("hero-2", 2, title(name, ACCENT_DISPLAY)))
+                            .child(motion::rise(
+                                "hero-3",
+                                4,
                                 div()
                                     .mt(px(14.0))
-                                    .max_w(px(300.0))
+                                    .max_w(px(330.0))
                                     .text_size(px(15.0))
                                     .line_height(px(21.0))
                                     .text_color(color(TEXT_SECONDARY))
                                     .child(subtitle),
-                            )
-                            .child(
+                            ))
+                            .child(motion::rise(
+                                "hero-4",
+                                6,
                                 div()
                                     .mt(px(16.0))
                                     .flex()
@@ -97,25 +111,7 @@ impl HomeView {
                                     .gap(px(8.0))
                                     .child(
                                         self.render_primary_btn("home-quick-play", "Play mix", Some("icons/play.svg"))
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                let first = this
-                                                    .recommendations
-                                                    .first()
-                                                    .or_else(|| this.recent_tracks.first())
-                                                    .or_else(|| this.liked_tracks.first())
-                                                    .cloned();
-                                                match first {
-                                                    Some(first) => {
-                                                        let q = if !this.recommendations.is_empty() {
-                                                            this.recommendations.clone()
-                                                        } else {
-                                                            this.recent_tracks.clone()
-                                                        };
-                                                        this.play_track(first, Some(q), cx);
-                                                    }
-                                                    None => this.navigate(Page::Search, cx),
-                                                }
-                                            })),
+                                            .on_click(cx.listener(|this, _ev, _win, cx| this.play_todays_mix(cx))),
                                     )
                                     .child(
                                         self.render_icon_btn("home-radio-btn", "icons/radio.svg", "Start radio")
@@ -135,10 +131,10 @@ impl HomeView {
                                         self.render_icon_btn("home-studio-btn", "icons/sliders.svg", "Studio")
                                             .on_click(cx.listener(|this, _ev, _win, cx| this.toggle_tray(cx))),
                                     ),
-                            ),
+                            )),
                     ),
             )
-            .when(!mixes.is_empty(), |d| {
+            .when(!mixes.is_empty() || self.mixes_loading, |d| {
                 d.child(
                     div()
                         .px(px(pad_x))
@@ -146,24 +142,48 @@ impl HomeView {
                         .flex_col()
                         .gap(px(16.0))
                         .child(self.render_section_heading("Daily", "mixes"))
-                        .child(div().flex().flex_row().gap(px(14.0)).children(mixes.iter().map(|m| {
-                            let art = ["mix1", "mix2", "mix3", "mix4", "mix5"][m.number - 1];
-                            let queue = m.tracks.clone();
-                            self.render_shelf_card(
-                                format!("home-mix-{}", m.number),
-                                img(woven(art, mix_w, mix_w, Tint::None))
-                                    .size(px(mix_w))
-                                    .rounded(px(10.0)),
-                                format!("Mix {}", m.number),
-                                m.artists.clone(),
-                                mix_w,
-                            )
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                if let Some(first) = queue.first().cloned() {
-                                    this.play_track(first, Some(queue.clone()), cx);
-                                }
+                        .child(if mixes.is_empty() {
+                            div().flex().flex_row().gap(px(14.0)).children((0..5).map(|i| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(motion::placeholder(format!("mix-wait-{i}"), i, mix_w, mix_w, 10.0))
+                                    .child(div().mt(px(13.0)).child(motion::placeholder(
+                                        format!("mix-wait-t-{i}"),
+                                        i,
+                                        mix_w * 0.62,
+                                        13.0,
+                                        5.0,
+                                    )))
+                                    .child(div().mt(px(7.0)).child(motion::placeholder(
+                                        format!("mix-wait-s-{i}"),
+                                        i,
+                                        mix_w * 0.85,
+                                        11.0,
+                                        5.0,
+                                    )))
                             }))
-                        }))),
+                        } else {
+                            div().flex().flex_row().gap(px(14.0)).children(mixes.iter().enumerate().map(|(i, m)| {
+                                let number = m.number;
+                                motion::rise(
+                                    format!("mix-{mixes_rev}-{number}"),
+                                    3 + i * 2,
+                                    self.render_shelf_card(
+                                        format!("home-mix-{number}"),
+                                        img(woven(mixes_view::mix_art(number), mix_w, mix_w, Tint::None))
+                                            .size(px(mix_w))
+                                            .rounded(px(10.0)),
+                                        mixes_view::mix_title(m),
+                                        m.blurb.clone(),
+                                        mix_w,
+                                        shell::CardPlay::Button(Rc::new(move |this, cx| this.play_mix(number, cx))),
+                                        cx,
+                                    )
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| this.open_mix(number, cx))),
+                                )
+                            }))
+                        }),
                 )
             })
             .when(shown > 0, |d| {
@@ -173,11 +193,33 @@ impl HomeView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .child(self.render_section_heading("Quick", "picks"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(self.render_section_heading("Quick", "picks"))
+                                .child(
+                                    self.render_icon_btn("home-new-picks", "icons/repeat.svg", "New picks")
+                                        .on_click(cx.listener(|this, _ev, _win, cx| this.new_picks(cx))),
+                                ),
+                        )
                         .child(div().ml(px(-10.0)).flex().flex_row().gap(px(18.0)).children((0..cols).map(|c| {
                             div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).children(
                                 (c * per_col..((c + 1) * per_col).min(shown)).map(|i| {
-                                    self.render_compact_track_cell("home-pick", i, picks[i].clone(), picks.clone(), cx)
+                                    motion::rise(
+                                        format!("pick-{picks_rev}-{i}"),
+                                        c * 2 + i % per_col,
+                                        self.render_compact_track_cell(
+                                            "home-pick",
+                                            i,
+                                            picks[i].clone(),
+                                            picks.clone(),
+                                            Some(self.picks[i].why.clone()),
+                                            cx,
+                                        ),
+                                    )
                                 }),
                             )
                         }))),
@@ -186,8 +228,8 @@ impl HomeView {
             .when(!self.recent_tracks.is_empty(), |d| {
                 d.child(self.render_track_shelf("home-rec-card", "Recently", "played", &self.recent_tracks, cx))
             })
-            .when(self.recommendations.len() > 3, |d| {
-                d.child(self.render_track_shelf("home-sug", "More for", "you", &self.recommendations, cx))
+            .when(more.len() > 3, |d| {
+                d.child(self.render_track_shelf("home-sug", "More for", "you", &more, cx))
             })
     }
 
@@ -202,11 +244,12 @@ impl HomeView {
     ) -> gpui::Div {
         let pad_x = self.page_pad_x();
         let clear: gpui::Hsla = color(BG_WHITE).into();
+        let queue = Rc::new(tracks.to_vec());
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(10.0))
             .child(div().px(px(pad_x)).child(self.render_section_heading(lead, accent)))
             .child(
                 div()
@@ -222,14 +265,18 @@ impl HomeView {
                             .flex_row()
                             .gap(px(16.0))
                             .px(px(pad_x))
+                            // Room for a lifted cover.
+                            .pt(px(6.0))
                             .children(tracks.iter().take(16).enumerate().map(|(i, track)| {
-                                let (t_play, t_rc, q) = (track.clone(), track.clone(), tracks.to_vec());
+                                let (t_play, t_rc, q) = (track.clone(), track.clone(), queue.clone());
                                 self.render_shelf_card(
                                     format!("{id}-{i}"),
                                     self.render_cover(track.cover_url.as_deref(), 168.0, 10.0),
                                     track.title.clone(),
                                     track.artist_line(),
                                     168.0,
+                                    shell::CardPlay::Card,
+                                    cx,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Right,
@@ -239,7 +286,7 @@ impl HomeView {
                                     }),
                                 )
                                 .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                    this.play_track(t_play.clone(), Some(q.clone()), cx);
+                                    this.play_track(t_play.clone(), Some(q.to_vec()), cx);
                                 }))
                             })),
                     )
@@ -1034,7 +1081,8 @@ color(TEXT_ON_BRAND),
                                                                                     } else {
                                                                                         Vec::new()
                                                                                     },
-                                                                                    cx,
+                                                                                    None,
+                                                                                        cx,
                                                                                 )
                                                                             }),
                                                                     ),
@@ -2083,7 +2131,11 @@ color(TEXT_ON_BRAND),
                     .flex_col()
                     .gap(px(2.0))
                     .children(tracks.iter().enumerate().map(|(i, t)| {
-                        self.render_track_row("col-trk", i, t.clone(), tracks.clone(), None, cx)
+                        motion::rise(
+                            format!("col-{i}"),
+                            i,
+                            self.render_track_row("col-trk", i, t.clone(), tracks.clone(), None, cx),
+                        )
                     }))
                     .into_any_element()
             })

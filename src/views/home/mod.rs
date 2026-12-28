@@ -2,6 +2,8 @@ mod chrome;
 mod discovery_pages;
 mod library_pages;
 mod lyrics_view;
+mod mixes_view;
+mod motion;
 mod playback;
 mod shell;
 mod state;
@@ -17,7 +19,6 @@ use gpui::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,7 @@ pub enum HomeViewEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
     Home,
+    Mix(usize),
     Search,
     Library,
     LikedSongs,
@@ -70,7 +72,7 @@ enum Page {
 impl Page {
     fn top_nav_index(&self) -> Option<usize> {
         match self {
-            Page::Home => Some(0),
+            Page::Home | Page::Mix(_) => Some(0),
             Page::Search | Page::Artist(_) | Page::Album(_) | Page::ExternalPlaylist(_) => Some(1),
             Page::Library | Page::LikedSongs | Page::Playlist(_) | Page::Import => Some(2),
             Page::Wrapped => Some(3),
@@ -335,7 +337,27 @@ pub struct HomeView {
     viewport_h: f32,
 
     playlist_search_input: Entity<TextInput>,
-    mix_cache: RefCell<Option<(u64, Rc<Vec<shell::DailyMix>>)>>,
+    /// Plays as the server returned them, newest first, repeats kept.
+    play_history: Vec<ApiTrack>,
+    playlist_tracks: Vec<ApiTrack>,
+    taste_log: crate::mixes::TasteLog,
+    daily: crate::mixes::Daily,
+    mixes_loading: bool,
+    mixes_tried: Option<Instant>,
+    mixes_rev: u64,
+    picks: Vec<crate::mixes::Pick>,
+    picks_seed: u64,
+    picks_rev: u64,
+    /// Seconds really heard of the current track, and whether they were logged.
+    listened_s: f32,
+    listen_noted: bool,
+    queue_extending: bool,
+    hover_card: Option<String>,
+    /// Last track liked from the dock, so that its heart beats once.
+    like_pop: Option<String>,
+    toast_rev: u64,
+    /// Page last entered, without the settings window.
+    shown_page: Option<Page>,
     stops_cache: RefCell<HashMap<String, [u32; 4]>>,
     _shortcuts: Subscription,
     /// Holds the keyboard whenever no text field does, so Space can play and pause.
@@ -603,7 +625,23 @@ impl HomeView {
             viewport_w: 1160.0,
             viewport_h: 740.0,
             playlist_search_input,
-            mix_cache: RefCell::new(None),
+            play_history: Vec::new(),
+            playlist_tracks: Vec::new(),
+            taste_log: Default::default(),
+            daily: Default::default(),
+            mixes_loading: false,
+            mixes_tried: None,
+            mixes_rev: 0,
+            picks: Vec::new(),
+            picks_seed: crate::mixes::now_secs() / 3600,
+            picks_rev: 0,
+            listened_s: 0.0,
+            listen_noted: false,
+            queue_extending: false,
+            hover_card: None,
+            like_pop: None,
+            toast_rev: 0,
+            shown_page: Some(Page::Home),
             stops_cache: RefCell::new(HashMap::new()),
             _shortcuts,
             focus_handle: cx.focus_handle(),
@@ -672,10 +710,6 @@ impl Render for HomeView {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
-            // Any click leaves the current text field; a click on a field focuses it right after.
-            .capture_any_mouse_down(cx.listener(|this, _ev: &MouseDownEvent, window, cx| {
-                window.focus(&this.focus_handle, cx);
-            }))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "space"
                     && !ev.keystroke.modifiers.modified()
@@ -687,41 +721,7 @@ impl Render for HomeView {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
-                if this.seeking {
-                    this.seek_from_mouse_x(ev.position.x, cx);
-                }
-                if this.dragging_volume {
-                    this.volume_from_mouse_x(ev.position.x, cx);
-                }
-                if this.dragging_speed {
-                    this.speed_from_mouse_x(ev.position.x, cx);
-                }
-                if this.dragging_pitch {
-                    this.pitch_from_mouse_x(ev.position.x, cx);
-                }
-                if let Some(band_idx) = this.dragging_eq_band {
-                    this.eq_band_from_mouse_y(band_idx, ev.position.y, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
-                    if this.seeking
-                        || this.dragging_volume
-                        || this.dragging_speed
-                        || this.dragging_pitch
-                        || this.dragging_eq_band.is_some()
-                    {
-                        this.seeking = false;
-                        this.dragging_volume = false;
-                        this.dragging_speed = false;
-                        this.dragging_pitch = false;
-                        this.dragging_eq_band = None;
-                        cx.notify();
-                    }
-                }),
-            )
+            .child(self.pointer_watch(cx))
             // Dedicated Visual Lyrics Stage OR Classic Ambient Lyrics Theater OR Pure-White App Shell
             .child(if self.visual_open {
                 self.render_visual_lyrics_stage(cx).into_any_element()
@@ -772,11 +772,7 @@ impl Render for HomeView {
                                                         ElementId::Name(
                                                             format!("page-enter-{page_rev}").into(),
                                                         ),
-                                                        Animation::new(Duration::from_millis(if settings_open {
-                                                            1
-                                                        } else {
-                                                            210
-                                                        })),
+                                                        Animation::new(Duration::from_millis(210)),
                                                         |el, delta| el.opacity(1.0 - (1.0 - delta).powi(3)),
                                                     ),
                                             ),
@@ -1165,6 +1161,11 @@ impl Render for HomeView {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(color(TEXT_ON_BRAND))
                                 .child(msg),
+                        )
+                        .with_spring(
+                            ElementId::Name(format!("toast-{}", self.toast_rev).into()),
+                            motion::lively(1.0).from(0.0),
+                            |el, x| el.opacity(x.clamp(0.0, 1.0)).bottom(px(112.0 - (1.0 - x) * 26.0)),
                         ),
                 )
             })
@@ -1172,9 +1173,82 @@ impl Render for HomeView {
 }
 
 impl HomeView {
+    /// Follows the pointer for the whole window. Element listeners stay silent under the dock and
+    /// the popovers, which would leave a slider stuck to a pointer that has let go.
+    fn pointer_watch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let on_move = view.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        on_move.update(cx, |this, cx| {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                this.drag_slider(ev.position, cx);
+                            } else {
+                                this.release_sliders(cx);
+                            }
+                        });
+                    }
+                });
+                let on_up = view.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left {
+                        on_up.update(cx, |this, cx| this.release_sliders(cx));
+                    }
+                });
+                // Any click leaves the current text field; a click on a field focuses it right after.
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        let focus = view.read(cx).focus_handle.clone();
+                        window.focus(&focus, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn drag_slider(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        if self.seeking {
+            self.seek_from_mouse_x(at.x, cx);
+        }
+        if self.dragging_volume {
+            self.volume_from_mouse_x(at.x, cx);
+        }
+        if self.dragging_speed {
+            self.speed_from_mouse_x(at.x, cx);
+        }
+        if self.dragging_pitch {
+            self.pitch_from_mouse_x(at.x, cx);
+        }
+        if let Some(band) = self.dragging_eq_band {
+            self.eq_band_from_mouse_y(band, at.y, cx);
+        }
+    }
+
+    fn release_sliders(&mut self, cx: &mut Context<Self>) {
+        let held = self.seeking
+            || self.dragging_volume
+            || self.dragging_speed
+            || self.dragging_pitch
+            || self.dragging_eq_band.is_some();
+        if held {
+            self.seeking = false;
+            self.dragging_volume = false;
+            self.dragging_speed = false;
+            self.dragging_pitch = false;
+            self.dragging_eq_band = None;
+            cx.notify();
+        }
+    }
+
     fn render_current_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.visible_page() {
             Page::Home | Page::Settings => self.render_home_page(cx).into_any_element(),
+            Page::Mix(n) => self.render_mix_page(*n, cx),
             Page::Search => self.render_search_page(cx).into_any_element(),
             Page::Artist(_) => self.render_artist_page(cx).into_any_element(),
             Page::Album(_) => self.render_collection_page(true, cx).into_any_element(),

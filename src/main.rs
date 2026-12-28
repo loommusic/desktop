@@ -8,6 +8,7 @@ mod audio;
 mod components;
 mod connect;
 mod media_controls;
+mod mixes;
 mod theme;
 mod updater;
 mod views;

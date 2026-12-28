@@ -572,6 +572,8 @@ impl HomeView {
                                     pl.name.clone(),
                                     sub,
                                     card_w,
+                                    shell::CardPlay::None,
+                                    cx,
                                 )
                                 .on_click(cx.listener(move |this, _ev, _win, cx| {
                                     this.open_playlist(pid.clone(), cx);
@@ -609,6 +611,7 @@ impl HomeView {
                                                     i,
                                                     t.clone(),
                                                     self.recent_tracks.clone(),
+                                                    None,
                                                     cx,
                                                 )
                                             }),
@@ -620,7 +623,7 @@ impl HomeView {
     }
 
     /// Header shared by playlists and liked songs: cover ringed in the panel colour over the band.
-    fn render_collection_header(&self, art: gpui::Div, stops: [u32; 4], title: String, meta: gpui::AnyElement) -> gpui::Div {
+    pub(super) fn render_collection_header(&self, art: gpui::Div, stops: [u32; 4], title: String, meta: gpui::AnyElement) -> gpui::Div {
         div().relative().w_full().child(self.render_woven_band(stops)).child(
             div()
                 .relative()
@@ -732,7 +735,7 @@ impl HomeView {
     }
 
     /// Actions, filter field and the track list on its soft grey block.
-    fn render_collection_body(
+    pub(super) fn render_collection_body(
         &self,
         id: &'static str,
         actions: gpui::Div,
@@ -793,7 +796,14 @@ impl HomeView {
                     .children(
                         shown
                             .into_iter()
-                            .map(|(i, (t, item))| self.render_track_row(id, i, t, queue.clone(), item, cx)),
+                            .enumerate()
+                            .map(|(rank, (i, (t, item)))| {
+                                motion::rise(
+                                    format!("{id}-{i}"),
+                                    rank,
+                                    self.render_track_row(id, i, t, queue.clone(), item, cx),
+                                )
+                            }),
                     )
             })
     }

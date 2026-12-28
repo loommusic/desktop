@@ -441,21 +441,14 @@ impl HomeView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(if is_current && self.is_playing {
-                        svg()
-                            .path("icons/play.svg")
-                            .size(px(11.0))
-                            .text_color(color(BRAND_PRIMARY))
+                    .child(if is_current {
+                        motion::playing_bars(self.anim_time_s, self.is_playing, 14.0, color(BRAND_PRIMARY))
                             .into_any_element()
                     } else {
                         div()
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if is_current {
-                                color(ACCENT_INK)
-                            } else {
-                                color(TEXT_MUTED)
-                            })
+                            .text_color(color(TEXT_MUTED))
                             .child(format!("{}", idx + 1))
                             .into_any_element()
                     }),
@@ -568,6 +561,7 @@ impl HomeView {
         idx: usize,
         track: ApiTrack,
         queue: Vec<ApiTrack>,
+        note: Option<String>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let is_current = self
@@ -589,7 +583,7 @@ impl HomeView {
 
         div()
             .id(ElementId::Name(format!("{id_prefix}-{idx}").into()))
-            .h(px(62.0))
+            .h(px(if note.is_some() { 74.0 } else { 62.0 }))
             .w_full()
             .px(px(10.0))
             .rounded(px(10.0))
@@ -615,7 +609,22 @@ impl HomeView {
                     this.play_track(track_play.clone(), Some(queue.clone()), cx);
                 }
             }))
-            .child(self.render_cover(cover_url.as_deref(), 46.0, 8.0))
+            .child({
+                let side = if note.is_some() { 54.0 } else { 46.0 };
+                div().relative().child(self.render_cover(cover_url.as_deref(), side, 8.0)).when(is_current, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(8.0))
+                            .bg(color_alpha(0x11111488))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(motion::playing_bars(self.anim_time_s, self.is_playing, 18.0, color(TEXT_ON_BRAND))),
+                    )
+                })
+            })
             .child(
                 div()
                     .flex_1()
@@ -645,7 +654,19 @@ impl HomeView {
                         color(TEXT_SECONDARY),
                         color(ACCENT_INK),
                         cx,
-                    )),
+                    ))
+                    .when_some(note, |d, note| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .text_color(color(TEXT_MUTED))
+                                .child(note),
+                        )
+                    }),
             )
             .when(!dur.is_empty(), |d| {
                 d.child(
@@ -1400,6 +1421,16 @@ impl HomeView {
         let remote_name = self.remote_target_device_name();
         let connect_open = self.connect_picker_open;
         let has_other_devices = self.connect_devices.len() > 1;
+        let track_key = track.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        // A new track slides in from the side; the same one never moves.
+        let swap = |id: &str| {
+            (
+                ElementId::Name(format!("{id}-{track_key}").into()),
+                Animation::new(Duration::from_millis(340)),
+            )
+        };
+        let (cover_id, cover_anim) = swap("dock-cover");
+        let (meta_id, meta_anim) = swap("dock-meta");
 
         div()
             .w_full()
@@ -1498,7 +1529,11 @@ impl HomeView {
                                         track.as_ref().and_then(|t| t.cover_url.as_deref()),
                                         56.0,
                                         9.0,
-                                    )),
+                                    ))
+                                    .with_animation(cover_id, cover_anim, |el, t| {
+                                        let ease = 1.0 - (1.0 - t).powi(4);
+                                        el.opacity(ease).top(px((1.0 - ease) * 16.0))
+                                    }),
                             )
                             .child(
                                 div()
@@ -1542,6 +1577,10 @@ impl HomeView {
                                             .text_color(color(TEXT_MUTED))
                                             .child("Choose a track")
                                             .into_any_element()
+                                    })
+                                    .with_animation(meta_id, meta_anim, |el, t| {
+                                        let ease = 1.0 - (1.0 - t).powi(4);
+                                        el.opacity(ease).left(px((1.0 - ease) * 14.0))
                                     }),
                             )
                             .when_some(track.clone(), |d, t_like| {
@@ -1559,7 +1598,15 @@ impl HomeView {
                                         .on_click(cx.listener(move |this, _ev, _win, cx| {
                                             this.toggle_like(t_like.clone(), cx);
                                         }))
-                                        .child(
+                                        .child(if is_liked && self.like_pop.as_ref() == Some(&track_key) {
+                                            motion::pop_icon(
+                                                format!("like-{track_key}"),
+                                                "icons/heart.svg",
+                                                15.5,
+                                                color(BRAND_PRIMARY),
+                                            )
+                                            .into_any_element()
+                                        } else {
                                             svg()
                                                 .path(if is_liked {
                                                     "icons/heart.svg"
@@ -1571,8 +1618,9 @@ impl HomeView {
                                                     color(BRAND_PRIMARY)
                                                 } else {
                                                     color(TEXT_MUTED)
-                                                }),
-                                        ),
+                                                })
+                                                .into_any_element()
+                                        }),
                                 )
                             }),
                     )
@@ -1662,21 +1710,38 @@ impl HomeView {
                                             }))
                                             .child(if self.audio_loading {
                                                 div()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(color(ON_ACCENT))
-                                                    .child("•••")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(3.0))
+                                                    .children((0..3).map(|i| {
+                                                        div()
+                                                            .size(px(5.0))
+                                                            .rounded_full()
+                                                            .bg(color(ON_ACCENT))
+                                                            .with_animation(
+                                                                ElementId::Name(format!("load-dot-{i}").into()),
+                                                                Animation::new(Duration::from_millis(900)).repeat(),
+                                                                move |el, t| {
+                                                                    let wave = ((t - i as f32 * 0.16)
+                                                                        * std::f32::consts::TAU)
+                                                                        .sin();
+                                                                    el.opacity(0.65 + 0.35 * wave).top(px(-2.5 * wave))
+                                                                },
+                                                            )
+                                                    }))
                                                     .into_any_element()
                                             } else {
-                                                svg()
-                                                    .path(if self.is_playing {
+                                                motion::pop_icon(
+                                                    format!("play-{}", self.is_playing),
+                                                    if self.is_playing {
                                                         "icons/pause.svg"
                                                     } else {
                                                         "icons/play.svg"
-                                                    })
-                                                    .size(px(16.0))
-                                                    .text_color(color(ON_ACCENT))
-                                                    .into_any_element()
+                                                    },
+                                                    16.0,
+                                                    color(ON_ACCENT),
+                                                )
+                                                .into_any_element()
                                             }),
                                     )
                                     .child(
@@ -1799,24 +1864,23 @@ impl HomeView {
                                                         div()
                                                             .relative()
                                                             .w_full()
-                                                            .child(self.render_thread(
+                                                            .child(self.render_live_thread(
+                                                                "dock-thread",
                                                                 progress,
-                                                                self.is_playing && !self.seeking,
-                                                                if self.is_playing { 4.0 } else { 0.0 },
                                                                 color(BRAND_PRIMARY),
-                                                                Some(color(0xE2E2EA)),
+                                                                color(0xE2E2EA),
                                                             ))
                                                             .child(
                                                                 div()
                                                                     .absolute()
-                                                                    .top(px(if seek_active { -1.0 } else { 0.0 }))
                                                                     .left(gpui::relative(progress))
-                                                                    .ml(px(if seek_active { -7.0 } else { -6.0 }))
-                                                                    .size(px(if seek_active { 14.0 } else { 12.0 }))
                                                                     .rounded_full()
                                                                     .bg(raised())
                                                                     .border_3()
-                                                                    .border_color(color(BRAND_PRIMARY)),
+                                                                    .border_color(color(BRAND_PRIMARY))
+                                                                    .with_spring("seek-knob", motion::lively(if seek_active { 15.0 } else { 12.0 }), |el, d| {
+                                                                        el.size(px(d)).top(px(6.0 - d / 2.0)).ml(px(-d / 2.0))
+                                                                    }),
                                                             ),
                                                     ),
                                             ),
@@ -2085,38 +2149,49 @@ impl HomeView {
                                                 ),
                                             )
                                             .child(
-                                                div()
-                                                    .relative()
-                                                    .h(px(if vol_active { 5.0 } else { 3.5 }))
-                                                    .w_full()
-                                                    .rounded_full()
-                                                    .bg(color(0xE2E2EA))
-                                                    .child(
                                                         div()
-                                                            .h_full()
-                                                            .w(gpui::relative(vol_ratio))
+                                                            .relative()
+                                                            .w_full()
                                                             .rounded_full()
-                                                            .bg(color(BRAND_PRIMARY)),
-                                                    )
-                                                    .when(vol_active, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .absolute()
-                                                                .top(px(-3.0))
-                                                                .left(gpui::relative(vol_ratio))
-                                                                .ml(px(-5.0))
-                                                                .size(px(10.5))
-                                                                .rounded_full()
-                                                                .bg(color(BRAND_PRIMARY))
-                                                                .shadow(vec![make_shadow(
-                                                                    BRAND_PRIMARY,
-                                                                    0.32,
-                                                                    1.0,
-                                                                    4.0,
-                                                                )]),
-                                                        )
-                                                    }),
-                                            ),
+                                                            .bg(color(0xE2E2EA))
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .rounded_full()
+                                                                    .bg(color(BRAND_PRIMARY))
+                                                                    .with_spring("vol-fill", motion::tight(vol_ratio), |el, v| {
+                                                                        el.w(gpui::relative(v.clamp(0.0, 1.0)))
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .inset_0()
+                                                                    .child(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .rounded_full()
+                                                                            .bg(color(BRAND_PRIMARY))
+                                                                            .shadow(vec![make_shadow(BRAND_PRIMARY, 0.32, 1.0, 4.0)])
+                                                                            .with_spring(
+                                                                                "vol-knob",
+                                                                                motion::lively(if vol_active { 11.0 } else { 0.0 }),
+                                                                                |el, d| {
+                                                                                    let d = d.max(0.0);
+                                                                                    el.size(px(d)).top(px(2.5 - d / 2.0)).ml(px(-d / 2.0))
+                                                                                },
+                                                                            ),
+                                                                    )
+                                                                    .with_spring("vol-knob-at", motion::tight(vol_ratio), |el, v| {
+                                                                        el.left(gpui::relative(v.clamp(0.0, 1.0)))
+                                                                    }),
+                                                            )
+                                                            .with_spring(
+                                                                "vol-height",
+                                                                motion::lively(if vol_active { 5.0 } else { 3.5 }),
+                                                                |el, h| el.h(px(h)),
+                                                            ),
+                                                    ),
                                     ),
                             )
                             .child(

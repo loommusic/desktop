@@ -616,6 +616,7 @@ impl HomeView {
             self.ensure_image_loaded(url, true, cx);
         }
 
+        self.close_listening(&track.id, cx);
         // Update local deduplicated Recently Played immediately
         self.recent_tracks.retain(|t| t.id != track.id);
         self.recent_tracks.insert(0, track.clone());
@@ -984,6 +985,7 @@ impl HomeView {
         };
         let next = self.queue[next_idx].clone();
         self.play_track(next, None, cx);
+        self.extend_queue(cx);
     }
 
     pub(super) fn play_prev(&mut self, cx: &mut Context<Self>) {
@@ -1060,6 +1062,7 @@ impl HomeView {
                 .detach();
         } else {
             self.liked_ids.insert(track.id.clone());
+            self.like_pop = Some(track.id.clone());
             self.liked_tracks.insert(0, track.clone());
             cx.background_executor()
                 .spawn(async move {

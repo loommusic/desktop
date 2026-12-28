@@ -564,12 +564,11 @@ impl HomeView {
                                                                     },
                                                                 ),
                                                             )
-                                                            .child(self.render_thread(
+                                                            .child(self.render_live_thread(
+                                                                "lyrics-thread",
                                                                 progress,
-                                                                self.is_playing && !self.seeking,
-                                                                if self.is_playing { 4.0 } else { 0.0 },
                                                                 color(TEXT_ON_BRAND),
-                                                                Some(color_alpha(0xFFFFFF3D)),
+                                                                color_alpha(0xFFFFFF3D),
                                                             )),
                                                     ),
                                             )
@@ -801,13 +800,11 @@ impl HomeView {
                                                                     .child(
                                                                         div()
                                                                             .h_full()
-                                                                            .w(gpui::relative(
-                                                                                vol_ratio,
-                                                                            ))
                                                                             .rounded_full()
-                                                                            .bg(color(
-                                                                                TEXT_ON_BRAND,
-                                                                            )),
+                                                                            .bg(color(TEXT_ON_BRAND))
+                                                                            .with_spring("lyr-vol-fill", motion::tight(vol_ratio), |el, v| {
+                                                                                el.w(gpui::relative(v.clamp(0.0, 1.0)))
+                                                                            }),
                                                                     ),
                                                             ),
                                                     ),

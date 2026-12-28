@@ -2,7 +2,6 @@ use super::*;
 use crate::art::{Tint, woven};
 use crate::theme::{ACCENT_DISPLAY, BG_FRAME, current_accent_rgb, is_dark_mode};
 use gpui::{PathBuilder, Rgba, canvas, point};
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 pub(super) const RAIL_W: f32 = 76.0;
@@ -11,10 +10,14 @@ const FRAME_BAR_H: f32 = 56.0;
 /// Space the floating dock covers at the bottom of every page.
 pub(super) const DOCK_CLEARANCE: f32 = 116.0;
 
-pub(super) struct DailyMix {
-    pub number: usize,
-    pub artists: String,
-    pub tracks: Vec<ApiTrack>,
+/// What the play button of a shelf card does.
+pub(super) enum CardPlay {
+    /// No button: opening the card is the only action.
+    None,
+    /// The whole card already plays.
+    Card,
+    /// The card opens something, the button plays it.
+    Button(Rc<dyn Fn(&mut HomeView, &mut Context<HomeView>)>),
 }
 
 struct Tip(&'static str);
@@ -43,96 +46,56 @@ pub(super) fn raised() -> Rgba {
     }
 }
 
-fn track_hash(tracks: &[ApiTrack], h: &mut impl Hasher) {
-    for t in tracks {
-        t.id.hash(h);
-    }
-}
-
-/// Splits the listener's own pool into up to five mixes. An artist never spans two mixes and the
-/// order inside a mix changes once a day.
-fn build_daily_mixes(pool: Vec<ApiTrack>, day: u64) -> Vec<DailyMix> {
-    const MIN_TRACKS: usize = 4;
-    let mut groups: Vec<(String, Vec<ApiTrack>)> = Vec::new();
-    let mut seen = HashSet::new();
-    for t in pool {
-        if !seen.insert(t.id.clone()) {
-            continue;
-        }
-        let artist = t.artists.first().cloned().unwrap_or_else(|| "Unknown artist".into());
-        match groups.iter_mut().find(|(a, _)| *a == artist) {
-            Some((_, list)) => list.push(t),
-            None => groups.push((artist, vec![t])),
-        }
-    }
-    let count = (seen.len() / MIN_TRACKS).min(groups.len()).min(5);
-    if count == 0 {
-        return Vec::new();
-    }
-    groups.sort_by_key(|(_, list)| std::cmp::Reverse(list.len()));
-    let mut bins: Vec<Vec<(String, Vec<ApiTrack>)>> = (0..count).map(|_| Vec::new()).collect();
-    for g in groups {
-        if let Some(bin) = bins
-            .iter_mut()
-            .min_by_key(|b| b.iter().map(|(_, l)| l.len()).sum::<usize>())
-        {
-            bin.push(g);
-        }
-    }
-    bins.into_iter()
-        .enumerate()
-        .map(|(i, bin)| {
-            let artists = bin
-                .iter()
-                .take(3)
-                .map(|(a, _)| a.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut tracks: Vec<ApiTrack> = bin.into_iter().flat_map(|(_, l)| l).collect();
-            let mut seed = (day as u32).wrapping_add(i as u32 * 7919) | 1;
-            for k in (1..tracks.len()).rev() {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                tracks.swap(k, (seed >> 8) as usize % (k + 1));
+fn thread_canvas(fraction: f32, phase: f32, amp: f32, thread: Rgba, rest: Option<Rgba>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let (x0, w) = (f32::from(b.left()), f32::from(b.size.width));
+            let y = f32::from(b.top()) + f32::from(b.size.height) / 2.0;
+            let end = w * fraction.clamp(0.0, 1.0);
+            if let Some(rest) = rest {
+                let mut p = PathBuilder::stroke(px(2.0));
+                p.move_to(point(px(x0 + end), px(y)));
+                p.line_to(point(px(x0 + w), px(y)));
+                if let Ok(path) = p.build() {
+                    window.paint_path(path, rest);
+                }
             }
-            DailyMix { number: i + 1, artists, tracks }
-        })
-        .collect()
+            if end < 1.0 {
+                return;
+            }
+            let mut p = PathBuilder::stroke(px(3.0));
+            let mut x = 0.0_f32;
+            loop {
+                // Taut at both ends so the thread leaves its anchor and meets the knob.
+                let ease = (x / 14.0).min((end - x) / 14.0).clamp(0.0, 1.0);
+                let dy = ((x - phase) * std::f32::consts::TAU / 26.0).sin() * amp * ease;
+                let at = point(px(x0 + x), px(y + dy));
+                if x == 0.0 {
+                    p.move_to(at);
+                } else {
+                    p.line_to(at);
+                }
+                if x >= end {
+                    break;
+                }
+                x = (x + 2.0).min(end);
+            }
+            if let Ok(path) = p.build() {
+                window.paint_path(path, thread);
+            }
+        },
+    )
+    .size_full()
 }
 
 impl HomeView {
-    /// Mixes stay put while listening: history changes alone never reshuffle them.
-    pub(super) fn daily_mixes(&self) -> Rc<Vec<DailyMix>> {
-        let day = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() / 86_400)
-            .unwrap_or(0);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        day.hash(&mut h);
-        track_hash(&self.recommendations, &mut h);
-        (self.recent_tracks.is_empty(), self.liked_tracks.is_empty()).hash(&mut h);
-        let key = h.finish();
-        if let Some((k, mixes)) = self.mix_cache.borrow().as_ref() {
-            if *k == key {
-                return mixes.clone();
-            }
-        }
-        let pool = self
-            .recommendations
-            .iter()
-            .chain(&self.recent_tracks)
-            .chain(&self.liked_tracks)
-            .cloned()
-            .collect();
-        let mixes = Rc::new(build_daily_mixes(pool, day));
-        *self.mix_cache.borrow_mut() = Some((key, mixes.clone()));
-        mixes
-    }
-
     // ─── Icon Rail ──────────────────────────────────────────────────────────────
 
-    fn rail_button(&self, id: &'static str, tip: &'static str, icon: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+    fn rail_button(&self, id: &'static str, tip: &'static str, icon: &'static str, active: bool, filled: bool) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
+            .relative()
             .w(px(48.0))
             .h(px(44.0))
             .flex_shrink_0()
@@ -141,16 +104,17 @@ impl HomeView {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(active, |d| {
+            .when(active && filled, |d| {
                 d.bg(raised()).shadow(vec![make_shadow(0x111114, 0.07, 1.0, 4.0)])
             })
             .when(!active, |d| d.hover(|s| s.bg(color(BG_HOVER))))
             .tooltip(move |_win, cx| cx.new(|_| Tip(tip)).into())
-            .child(svg().path(icon).size(px(20.0)).text_color(if active {
-                color(BRAND_PRIMARY)
-            } else {
-                color(TEXT_PRIMARY)
-            }))
+            .child(motion::pop_icon(
+                format!("{id}-{active}"),
+                icon,
+                20.0,
+                if active { color(BRAND_PRIMARY) } else { color(TEXT_PRIMARY) },
+            ))
     }
 
     pub(super) fn render_rail(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -196,9 +160,23 @@ impl HomeView {
                     .flex_col()
                     .gap(px(4.0))
                     .pt(px(6.0))
+                    .relative()
+                    .when_some(active, |d, i| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .w(px(48.0))
+                                .h(px(44.0))
+                                .rounded(px(12.0))
+                                .bg(raised())
+                                .shadow(vec![make_shadow(0x111114, 0.07, 1.0, 4.0)])
+                                .with_spring("rail-pill", motion::lively(i as f32), |el, at| el.top(px(6.0 + at * 48.0))),
+                        )
+                    })
                     .children(nav.into_iter().enumerate().map(|(i, (page, label, on, off))| {
                         let is_on = active == Some(i);
-                        self.rail_button(label, label, if is_on { on } else { off }, is_on)
+                        self.rail_button(label, label, if is_on { on } else { off }, is_on, false)
                             .on_click(cx.listener(move |this, _ev, _win, cx| {
                                 this.navigate(page.clone(), cx);
                             }))
@@ -277,7 +255,7 @@ impl HomeView {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        self.rail_button("rail-settings", "Settings", "icons/settings.svg", self.page == Page::Settings)
+                        self.rail_button("rail-settings", "Settings", "icons/settings.svg", self.page == Page::Settings, true)
                             .on_click(cx.listener(|this, _ev, _win, cx| this.navigate(Page::Settings, cx))),
                     )
                     .child(
@@ -421,47 +399,16 @@ impl HomeView {
 
     pub(super) fn render_thread(&self, fraction: f32, moving: bool, amp: f32, thread: Rgba, rest: Option<Rgba>) -> gpui::Div {
         let phase = if moving { self.anim_time_s * 16.0 } else { 0.0 };
-        div().w_full().h(px(amp.max(4.0) * 2.0 + 4.0)).child(
-            canvas(
-                |_, _, _| (),
-                move |b, _, window, _| {
-                    let (x0, w) = (f32::from(b.left()), f32::from(b.size.width));
-                    let y = f32::from(b.top()) + f32::from(b.size.height) / 2.0;
-                    let end = w * fraction.clamp(0.0, 1.0);
-                    if let Some(rest) = rest {
-                        let mut p = PathBuilder::stroke(px(2.0));
-                        p.move_to(point(px(x0 + end), px(y)));
-                        p.line_to(point(px(x0 + w), px(y)));
-                        if let Ok(path) = p.build() {
-                            window.paint_path(path, rest);
-                        }
-                    }
-                    if end < 1.0 {
-                        return;
-                    }
-                    let mut p = PathBuilder::stroke(px(3.0));
-                    let mut x = 0.0_f32;
-                    loop {
-                        // Taut at both ends so the thread leaves its anchor and meets the knob.
-                        let ease = (x / 14.0).min((end - x) / 14.0).clamp(0.0, 1.0);
-                        let dy = ((x - phase) * std::f32::consts::TAU / 26.0).sin() * amp * ease;
-                        let at = point(px(x0 + x), px(y + dy));
-                        if x == 0.0 {
-                            p.move_to(at);
-                        } else {
-                            p.line_to(at);
-                        }
-                        if x >= end {
-                            break;
-                        }
-                        x = (x + 2.0).min(end);
-                    }
-                    if let Ok(path) = p.build() {
-                        window.paint_path(path, thread);
-                    }
-                },
-            )
-            .size_full(),
+        div().w_full().h(px(amp.max(4.0) * 2.0 + 4.0)).child(thread_canvas(fraction, phase, amp, thread, rest))
+    }
+
+    /// Progress of the current track: the wave swells on play and is pulled taut on pause.
+    pub(super) fn render_live_thread(&self, id: &'static str, fraction: f32, thread: Rgba, rest: Rgba) -> impl IntoElement + use<> {
+        let phase = self.anim_time_s * 16.0;
+        div().w_full().h(px(12.0)).with_spring(
+            id,
+            SpringAnimation::new(SpringConfig::new(170.0, 15.0, 1.0)).to(if self.is_playing { 4.0 } else { 0.0 }),
+            move |el, amp| el.child(thread_canvas(fraction, phase, amp, thread, Some(rest))),
         )
     }
 
@@ -579,17 +526,79 @@ impl HomeView {
             .child(label.to_string())
     }
 
-    /// Artwork with a title and one muted line, used by every shelf.
-    pub(super) fn render_shelf_card(&self, id: String, art: impl IntoElement, title: String, sub: String, w: f32) -> gpui::Stateful<gpui::Div> {
+    /// Artwork with a title and one muted line, used by every shelf. The artwork lifts under the
+    /// pointer and brings up its play button.
+    pub(super) fn render_shelf_card(
+        &self,
+        id: String,
+        art: impl IntoElement,
+        title: String,
+        sub: String,
+        w: f32,
+        play: CardPlay,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hovered = self.hover_card.as_deref() == Some(id.as_str());
+        let target = if hovered { 1.0 } else { 0.0 };
+        let hover_id = id.clone();
+        let button = match play {
+            CardPlay::None => None,
+            CardPlay::Card => Some(None),
+            CardPlay::Button(f) => Some(Some(f)),
+        };
         div()
-            .id(ElementId::Name(id.into()))
+            .id(ElementId::Name(id.clone().into()))
             .w(px(w))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .cursor_pointer()
-            .hover(|s| s.opacity(0.9))
-            .child(art)
+            .on_hover(cx.listener(move |this, over: &bool, _win, cx| {
+                if *over {
+                    this.hover_card = Some(hover_id.clone());
+                } else if this.hover_card.as_ref() == Some(&hover_id) {
+                    this.hover_card = None;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .child(art)
+                    .when_some(button, |d, action| {
+                        d.child(
+                            div()
+                                .id(ElementId::Name(format!("{id}-play").into()))
+                                .absolute()
+                                .right(px(10.0))
+                                .size(px(40.0))
+                                .rounded(px(12.0))
+                                .bg(color(BRAND_PRIMARY))
+                                .shadow(vec![make_shadow(0x111114, 0.28, 4.0, 14.0)])
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg().path("icons/play.svg").size(px(16.0)).text_color(color(crate::theme::ON_ACCENT)))
+                                .when_some(action, |b, action| {
+                                    b.hover(|s| s.bg(color(BRAND_HOVER))).on_click(cx.listener(
+                                        move |this, _ev, _win, cx| {
+                                            cx.stop_propagation();
+                                            action(this, cx);
+                                        },
+                                    ))
+                                })
+                                .with_spring("card-play", motion::lively(target), |el, x| {
+                                    el.opacity(x.clamp(0.0, 1.0)).bottom(px(x * 10.0))
+                                }),
+                        )
+                    })
+                    .with_spring("card-lift", motion::lively(target), |el, x| {
+                        el.top(px(-5.0 * x))
+                            .shadow(vec![make_shadow(0x111114, 0.20 * x.clamp(0.0, 1.0), 10.0, 24.0)])
+                    }),
+            )
             .child(
                 div()
                     .mt(px(10.0))
