@@ -176,6 +176,14 @@ fn save<T: Serialize>(kind: &str, user_id: &str, value: &T) {
     }
 }
 
+pub fn load_mixing(user_id: &str) -> crate::mix_store::Settings {
+    load("mixing", user_id)
+}
+
+pub fn save_mixing(user_id: &str, settings: &crate::mix_store::Settings) {
+    save("mixing", user_id, settings);
+}
+
 pub fn load_log(user_id: &str) -> TasteLog {
     load("taste", user_id)
 }
@@ -190,6 +198,37 @@ pub fn load_daily(user_id: &str) -> Daily {
 
 pub fn save_daily(user_id: &str, daily: &Daily) {
     save("mixes", user_id, daily);
+}
+
+// ─── Home ───────────────────────────────────────────────────────────────────
+
+/// What the app showed last, to open on it next time instead of waiting for the network.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct HomeSnapshot {
+    pub user: Option<api::UserProfile>,
+    pub playlists: Vec<api::ApiPlaylist>,
+    pub playlist_covers: std::collections::HashMap<String, Vec<String>>,
+    pub playlist_counts: std::collections::HashMap<String, usize>,
+    pub playlist_tracks: Vec<ApiTrack>,
+    pub liked: Vec<ApiTrack>,
+    pub history: Vec<ApiTrack>,
+    pub recommendations: Vec<ApiTrack>,
+    pub current: Option<ApiTrack>,
+    pub queue: Vec<ApiTrack>,
+}
+
+pub fn load_home() -> HomeSnapshot {
+    load("home", "last")
+}
+
+pub fn save_home(home: &HomeSnapshot) {
+    save("home", "last", home);
+}
+
+pub fn forget_home() {
+    if let Some(path) = file("home", "last") {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 // ─── Taste ──────────────────────────────────────────────────────────────────

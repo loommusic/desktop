@@ -1,9 +1,376 @@
 use super::shell::raised;
 use super::*;
 use crate::art::{Tint, woven};
-use crate::theme::{ACCENT_INK, ON_ACCENT, current_accent_rgb, on_accent_for, raw_color};
+use crate::theme::{ACCENT_INK, ON_ACCENT, accent_deep_rgb, current_accent_rgb, on_accent_for, raw_color};
 
 impl HomeView {
+    /// Space used by the songs kept on this computer, and what may be done about it.
+    fn render_discord_setting(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let on = crate::discord::enabled();
+        div()
+            .p(px(22.0))
+            .rounded(px(14.0))
+            .bg(color(BG_ALABASTER))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .size(px(40.0))
+                    .flex_shrink_0()
+                    .rounded(px(10.0))
+                    .bg(raw_color(crate::theme::DISCORD_BG))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg().path("icons/discord.svg").size(px(21.0)).text_color(raw_color(0xFFFFFF))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child("Discord status"),
+                    )
+                    .child(
+                        div().text_size(px(12.5)).line_height(px(18.0)).text_color(color(TEXT_MUTED)).child(
+                            "Shows the song you are playing on your Discord profile, with a link to Loom. The Discord app must be open.",
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("discord-toggle")
+                    .relative()
+                    .flex_shrink_0()
+                    .w(px(46.0))
+                    .h(px(26.0))
+                    .rounded_full()
+                    .bg(if on { color(BRAND_PRIMARY) } else { color(0xD2D2DC) })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        crate::discord::set_enabled(!on);
+                        this.sync_discord(true);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .left(px(3.0))
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(color(BG_WHITE))
+                            .shadow(vec![make_shadow(0x111114, 0.16, 1.5, 4.0)])
+                            .with_spring(
+                                "discord-knob",
+                                SpringAnimation::new(SpringConfig::new(480.0, 28.0, 1.0)).to(if on { 20.0 } else { 0.0 }),
+                                |el, x| el.left(px(3.0 + x)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_cache_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
+        const STEP: f32 = 64.0;
+        const THREAD: u32 = 0xFFEBD9;
+        let limit = audio_cache::limit();
+        let on = audio_cache::save_ahead();
+        let n = self.cached_tracks.len();
+        let songs = format!("{n} song{}", if n == 1 { "" } else { "s" });
+        let ahead = audio_cache::ahead_bytes().min(self.cached_bytes);
+        let played = self.cached_bytes - ahead;
+        let limit_idx = audio_cache::LIMITS.iter().position(|l| *l == limit).unwrap_or(1);
+        let sure = self.confirm_clear_cache && n > 0;
+
+        let card = || {
+            div()
+                .p(px(22.0))
+                .rounded(px(14.0))
+                .bg(color(BG_ALABASTER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(24.0))
+        };
+        let text = |title: &'static str, note: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(div().text_size(px(12.5)).line_height(px(18.0)).text_color(color(TEXT_MUTED)).child(note))
+        };
+        let accent = raw_color(current_accent_rgb());
+        let thread = raw_color(THREAD);
+        let segment = |bytes: u64, fill| {
+            let share = (bytes as f64 / limit.max(1) as f64).min(1.0) as f32;
+            div().h_full().w(gpui::relative(share)).when(bytes > 0, |d| d.min_w(px(8.0))).rounded_full().bg(fill)
+        };
+        let legend = |fill, label: &'static str, bytes: u64| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .text_size(px(12.5))
+                .text_color(thread)
+                .child(div().size(px(8.0)).rounded_full().bg(fill))
+                .child(format!("{label} {}", audio_cache::format_size(bytes)))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .pb(px(6.0))
+                    .font_family(FONT_DISPLAY)
+                    .text_size(px(30.0))
+                    .line_height(px(36.0))
+                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                    .text_color(color(TEXT_PRIMARY))
+                    .child("Cache"),
+            )
+            // The cloth of the Cached Songs cover, spread over the whole card.
+            .child(
+                div()
+                    .h(px(204.0))
+                    .rounded(px(18.0))
+                    .overflow_hidden()
+                    .bg(raw_color(accent_deep_rgb()))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(24.0))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .font_family(FONT_DISPLAY)
+                                            .text_size(px(50.0))
+                                            .line_height(px(54.0))
+                                            .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                            .text_color(thread)
+                                            .child(audio_cache::format_size(self.cached_bytes)),
+                                    )
+                                    .child(
+                                        div().text_size(px(14.0)).text_color(thread).opacity(0.8).child(format!(
+                                            "{songs}, out of {} allowed",
+                                            audio_cache::format_size(limit)
+                                        )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .h(px(8.0))
+                                            .w_full()
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .bg(thread.opacity(0.16))
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(2.0))
+                                            .child(segment(played, accent))
+                                            .child(segment(ahead, thread)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(18.0))
+                                            .child(legend(accent, "Played", played))
+                                            .child(legend(thread, "Saved ahead", ahead)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        img(woven("saved", 204.0, 204.0, Tint::Over(accent_deep_rgb())))
+                            .size(px(204.0))
+                            .flex_shrink_0()
+                            .rounded_r(px(18.0)),
+                    ),
+            )
+            .child(
+                card()
+                    .child(text("Save songs ahead", "Loom guesses what you will play next from your quick picks, mixes and recent likes, and gets it ready.".into()))
+                    .child(
+                        div()
+                            .id("cache-ahead")
+                            .relative()
+                            .flex_shrink_0()
+                            .w(px(46.0))
+                            .h(px(26.0))
+                            .rounded_full()
+                            .bg(if on { color(BRAND_PRIMARY) } else { color(0xD2D2DC) })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                audio_cache::set_save_ahead(!on);
+                                if !on {
+                                    this.start_saving_ahead(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .left(px(3.0))
+                                    .size(px(20.0))
+                                    .rounded_full()
+                                    .bg(color(BG_WHITE))
+                                    .shadow(vec![make_shadow(0x111114, 0.16, 1.5, 4.0)])
+                                    .with_spring(
+                                        "cache-ahead-knob",
+                                        SpringAnimation::new(SpringConfig::new(480.0, 28.0, 1.0))
+                                            .to(if on { 20.0 } else { 0.0 }),
+                                        |el, x| el.left(px(3.0 + x)),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                card()
+                    .child(text("Space limit", "When it is full, the songs you play least make room for new ones.".into()))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .h(px(36.0))
+                            .p(px(3.0))
+                            .rounded(px(10.0))
+                            .bg(color(BG_SUBTLE))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .left(px(3.0))
+                                    .w(px(STEP))
+                                    .h(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(raised())
+                                    .shadow(vec![make_shadow(0x111114, 0.08, 1.5, 4.0)])
+                                    .with_spring(
+                                        "cache-limit-pill",
+                                        SpringAnimation::new(SpringConfig::new(440.0, 30.0, 1.0))
+                                            .to(limit_idx as f32 * STEP),
+                                        |el, x| el.left(px(3.0 + x)),
+                                    ),
+                            )
+                            .children(audio_cache::LIMITS.map(|l| {
+                                let active = l == limit;
+                                div()
+                                    .id(ElementId::Name(format!("cache-limit-{l}").into()))
+                                    .relative()
+                                    .w(px(STEP))
+                                    .h(px(30.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.5))
+                                    .font_weight(if active { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM })
+                                    .text_color(color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }))
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                        audio_cache::set_limit(l);
+                                        this.sync_cached(cx);
+                                    }))
+                                    .child(audio_cache::format_size(l))
+                            })),
+                    ),
+            )
+            .child(
+                card()
+                    .child(text(
+                        "Clear the cache",
+                        if n == 0 {
+                            "Nothing is saved on this computer yet.".into()
+                        } else if sure {
+                            format!("This removes {songs} from this computer. Your likes and playlists stay.")
+                        } else {
+                            format!("Frees {}. Your likes and playlists stay.", audio_cache::format_size(self.cached_bytes))
+                        },
+                    ))
+                    .when(sure, |d| {
+                        d.child(self.render_secondary_btn("cache-clear-no", "Keep them", None).flex_shrink_0().on_click(
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.confirm_clear_cache = false;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when(n > 0, |d| {
+                        d.child(
+                            div()
+                                .id("cache-clear")
+                                .flex_shrink_0()
+                                .h(px(38.0))
+                                .px(px(16.0))
+                                .rounded(px(10.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                                .bg(if sure { raw_color(0xD92D20) } else { raw_color(0xD92D20).opacity(0.1) })
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if sure { raw_color(0xFFFFFF) } else { color(DANGER) })
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    if sure {
+                                        audio_cache::clear();
+                                        this.sync_cached(cx);
+                                        this.show_toast("Cache cleared", false, cx);
+                                    }
+                                    this.confirm_clear_cache = !sure;
+                                    cx.notify();
+                                }))
+                                .child(svg().path("icons/trash.svg").size(px(14.0)).text_color(if sure {
+                                    raw_color(0xFFFFFF)
+                                } else {
+                                    color(DANGER)
+                                }))
+                                .child(if sure { "Remove all" } else { "Clear" }),
+                        )
+                    }),
+            )
+    }
+
     // ─── Page 7: Editorial Magazine Wrapped Showcase (Zero SaaS KPI Boxes!) ─────
 
     pub(super) fn render_wrapped_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -394,10 +761,11 @@ impl HomeView {
             .iter()
             .position(|(v, _)| *v == self.settings_audio_quality.as_str())
             .unwrap_or(2);
-        let sections: [(SettingsSection, &str, &str); 4] = [
+        let sections: [(SettingsSection, &str, &str); 5] = [
             (SettingsSection::Account, "Profile", "icons/user.svg"),
             (SettingsSection::Appearance, "Appearance", "icons/sparkles.svg"),
             (SettingsSection::Playback, "Playback", "icons/sliders.svg"),
+            (SettingsSection::Cache, "Cache", "icons/import.svg"),
             (
                 SettingsSection::Integrations,
                 "Connections",
@@ -470,6 +838,7 @@ impl HomeView {
                                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                                         if this.settings_section != sec {
                                             this.settings_section = sec;
+                                            this.confirm_clear_cache = false;
                                             this.settings_anim_rev =
                                                 this.settings_anim_rev.wrapping_add(1);
                                             cx.notify();
@@ -1228,6 +1597,8 @@ div()
                             )
                             .into_any_element(),
 
+                        SettingsSection::Cache => self.render_cache_settings(cx).into_any_element(),
+
                         SettingsSection::Integrations => div()
                             .flex()
                             .flex_col()
@@ -1381,6 +1752,7 @@ div()
                                         )
                                     }),
                             )
+                            .child(self.render_discord_setting(cx))
                             .into_any_element(),
                     })
                     .with_animation(

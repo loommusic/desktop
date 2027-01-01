@@ -5,7 +5,7 @@ use gpui::{
     Render, Styled, Window, div, prelude::FluentBuilder, px, svg,
 };
 
-use crate::api::{self, UserProfile};
+use crate::api::{self, SessionCheck, UserProfile};
 use crate::components::titlebar::WindowChrome;
 use crate::theme::{BG_WHITE, BRAND_PRIMARY, FONT_DISPLAY, FONT_UI, TEXT_MUTED, TEXT_PRIMARY, color};
 use crate::views::auth::{AuthView, AuthViewEvent};
@@ -18,6 +18,8 @@ pub struct LoomApp {
     session_token: Option<String>,
     /// True while verifying a stored session token at launch (prevents flashing AuthView).
     restoring_session: bool,
+    /// The server could not be reached yet.
+    offline: bool,
     /// True while HomeView is loading its initial playlists/history/recommendations
     /// (prevents flashing an empty Home screen).
     home_hydrating: bool,
@@ -45,40 +47,71 @@ impl LoomApp {
         let stored_session = api::load_session();
         let restoring_session = stored_session.is_some();
 
-        // Restore existing local session if still valid — keep splash visible until verified!
-        if let Some(stored) = stored_session {
-            let token = stored.token.clone();
-            let task = cx
-                .background_executor()
-                .spawn(async move { api::fetch_me(&token).map(|user| (token, user)) });
+        cx.background_executor().spawn(async { api::trim_covers() }).detach();
 
-            cx.spawn(async move |this, cx| {
-                let res = task.await;
-                let _ = this.update(cx, |app, cx| match res {
-                    Ok((token, user)) => {
-                        app.restoring_session = false;
-                        app.enter_authenticated(token, user, cx);
-                    }
-                    Err(_) => {
-                        app.restoring_session = false;
-                        app.home_hydrating = false;
-                        app.reveal_rev = app.reveal_rev.wrapping_add(1);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
-
-        Self {
+        let mut this = Self {
             window_chrome,
             auth_view,
             home_view: None,
             session_token: None,
             restoring_session,
+            offline: false,
             home_hydrating: false,
             reveal_rev: 0,
+        };
+
+        if let Some(stored) = stored_session {
+            // Opens on what was there last time. The session is checked while it is already in use.
+            if let Some(user) = crate::mixes::load_home().user {
+                this.restoring_session = false;
+                this.enter_authenticated(stored.token.clone(), user, cx);
+                this.home_hydrating = false;
+            }
+            this.check_session(stored.token, cx);
         }
+        this
+    }
+
+    fn check_session(&mut self, token: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut wait = 2;
+            loop {
+                let t = token.clone();
+                let check = cx.background_executor().spawn(async move { api::check_session(&t) }).await;
+                let retry = this.update(cx, |app, cx| {
+                    // Signed out, or signed in again, in the meantime.
+                    if !app.restoring_session && app.session_token.as_ref() != Some(&token) {
+                        return false;
+                    }
+                    match check {
+                        SessionCheck::Valid(user) => {
+                            app.restoring_session = false;
+                            match &app.home_view {
+                                Some(home) => home.update(cx, |h, cx| h.session_confirmed(user, app.offline, cx)),
+                                None => app.enter_authenticated(token.clone(), user, cx),
+                            }
+                            app.offline = false;
+                            false
+                        }
+                        SessionCheck::Refused => {
+                            app.sign_out(cx);
+                            false
+                        }
+                        SessionCheck::Offline => {
+                            app.offline = true;
+                            cx.notify();
+                            true
+                        }
+                    }
+                });
+                if !matches!(retry, Ok(true)) {
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_secs(wait)).await;
+                wait = (wait * 2).min(30);
+            }
+        })
+        .detach();
     }
 
     fn enter_authenticated(&mut self, token: String, user: UserProfile, cx: &mut Context<Self>) {
@@ -136,7 +169,9 @@ impl LoomApp {
     }
 
     fn render_splash(&self) -> impl IntoElement {
-        let status = if self.restoring_session {
+        let status = if self.offline {
+            "No connection. Trying again..."
+        } else if self.restoring_session {
             "Restoring your session..."
         } else {
             "Loading your library..."

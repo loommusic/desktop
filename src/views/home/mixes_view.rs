@@ -217,7 +217,7 @@ impl HomeView {
             3 => [0x804064, 0xB97395, 0xB97395, 0x804064],
             _ => [0x4E5A8E, 0x8898CE, 0x8898CE, 0x4E5A8E],
         };
-        let queue = mix.tracks.clone();
+        let queue = &mix.tracks;
         let shuffled = queue.clone();
         let minutes = queue.iter().map(|t| t.duration_ms).sum::<u64>() / 60_000;
         let meta = div()
@@ -253,7 +253,7 @@ impl HomeView {
             .flex()
             .flex_col()
             .child(self.render_collection_header(art, stops, mix_title(mix), meta))
-            .child(self.render_collection_body("mix", actions, rows, queue, "", cx))
+            .child(self.render_collection_body("mix", actions, rows, "", cx))
             .into_any_element()
     }
 

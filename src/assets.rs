@@ -78,6 +78,8 @@ const PH_CHEVRON_RIGHT: &[u8] = include_bytes!("../assets/icons/chevron-right.sv
 const PH_CHEVRON_DOWN: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
 const PH_CHEVRON_UP: &[u8] = include_bytes!("../assets/icons/chevron-up.svg");
 const PH_SLIDERS: &[u8] = include_bytes!("../assets/icons/sliders.svg");
+const PH_MIX: &[u8] = include_bytes!("../assets/icons/mix.svg");
+const PH_SORT: &[u8] = include_bytes!("../assets/icons/sort.svg");
 const PH_DEVICES: &[u8] = include_bytes!("../assets/icons/devices.svg");
 const PH_SIGN_OUT: &[u8] = include_bytes!("../assets/icons/sign-out.svg");
 const PH_USER: &[u8] = include_bytes!("../assets/icons/user.svg");
@@ -145,6 +147,8 @@ impl AssetSource for LoomAssets {
             "icons/chevron-down.svg" => Some(PH_CHEVRON_DOWN),
             "icons/chevron-up.svg" => Some(PH_CHEVRON_UP),
             "icons/sliders.svg" => Some(PH_SLIDERS),
+            "icons/mix.svg" => Some(PH_MIX),
+            "icons/sort.svg" => Some(PH_SORT),
             "icons/devices.svg" => Some(PH_DEVICES),
             "icons/sign-out.svg" => Some(PH_SIGN_OUT),
             "icons/user.svg" => Some(PH_USER),
@@ -213,6 +217,8 @@ impl AssetSource for LoomAssets {
             "icons/chevron-down.svg".into(),
             "icons/chevron-up.svg".into(),
             "icons/sliders.svg".into(),
+            "icons/mix.svg".into(),
+            "icons/sort.svg".into(),
             "icons/devices.svg".into(),
             "icons/sign-out.svg".into(),
             "icons/user.svg".into(),

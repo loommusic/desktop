@@ -2,14 +2,17 @@ mod chrome;
 mod discovery_pages;
 mod library_pages;
 mod lyrics_view;
+mod mixing;
 mod mixes_view;
 mod motion;
+mod ordering;
 mod playback;
 mod shell;
 mod state;
 mod tools_tray;
 mod wrapped_settings;
 
+use crate::art::{Tint, woven};
 use gpui::{
     Animation, AnimationExt, AppContext, Bounds, Context, ElementId, Entity, EventEmitter, FocusHandle, Image,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -27,6 +30,7 @@ use crate::api::{
     ApiPlaylistItem, ApiTrack, ApiWrapped, UserProfile,
 };
 use crate::audio::AudioEngine;
+use crate::audio_cache;
 use crate::components::text_input::TextInput;
 use crate::components::titlebar::WindowChrome;
 use crate::media_controls::{SystemMediaAction, SystemMediaBridge};
@@ -60,6 +64,7 @@ enum Page {
     Search,
     Library,
     LikedSongs,
+    CachedSongs,
     Playlist(String),
     Artist(String),
     Album(String),
@@ -74,7 +79,7 @@ impl Page {
         match self {
             Page::Home | Page::Mix(_) => Some(0),
             Page::Search | Page::Artist(_) | Page::Album(_) | Page::ExternalPlaylist(_) => Some(1),
-            Page::Library | Page::LikedSongs | Page::Playlist(_) | Page::Import => Some(2),
+            Page::Library | Page::LikedSongs | Page::CachedSongs | Page::Playlist(_) | Page::Import => Some(2),
             Page::Wrapped => Some(3),
             Page::Settings => None,
         }
@@ -95,6 +100,7 @@ enum SettingsSection {
     Account,
     Appearance,
     Playback,
+    Cache,
     Integrations,
 }
 
@@ -104,7 +110,8 @@ impl SettingsSection {
             SettingsSection::Account => 0,
             SettingsSection::Appearance => 1,
             SettingsSection::Playback => 2,
-            SettingsSection::Integrations => 3,
+            SettingsSection::Cache => 3,
+            SettingsSection::Integrations => 4,
         }
     }
 }
@@ -242,6 +249,15 @@ pub struct HomeView {
     audio_loading: bool,
     play_request_id: u64,
     video_id_cache: HashMap<String, String>,
+    /// Songs kept on this computer, as of `cached_rev`.
+    cached_tracks: Vec<ApiTrack>,
+    cached_bytes: u64,
+    cached_rev: u64,
+    /// Shuffle draws the next song early, so that it can be loaded ahead: (current, next).
+    shuffle_next: Option<(String, ApiTrack)>,
+    saving_ahead: bool,
+    failed_in_a_row: u32,
+    confirm_clear_cache: bool,
     resolved_artists_cache: HashMap<String, Vec<String>>,
     yt_connected: bool,
     yt_auth_challenge: Option<DeviceAuthChallenge>,
@@ -337,6 +353,9 @@ pub struct HomeView {
     viewport_h: f32,
 
     playlist_search_input: Entity<TextInput>,
+    mixing: mixing::Mixing,
+    ordering: ordering::Ordering,
+    page_scroll: gpui::ScrollHandle,
     /// Plays as the server returned them, newest first, repeats kept.
     play_history: Vec<ApiTrack>,
     playlist_tracks: Vec<ApiTrack>,
@@ -356,6 +375,7 @@ pub struct HomeView {
     /// Last track liked from the dock, so that its heart beats once.
     like_pop: Option<String>,
     toast_rev: u64,
+    discord_shown: Option<crate::discord::Playing>,
     /// Page last entered, without the settings window.
     shown_page: Option<Page>,
     stops_cache: RefCell<HashMap<String, [u32; 4]>>,
@@ -420,6 +440,8 @@ impl HomeView {
                 this.set_lyrics_open(false, cx);
                 this.set_visual_open(false, cx);
                 this.search_input.update(cx, |i, cx| i.focus(window, cx));
+            } else if k.key == "escape" && this.mixing.editor.is_some() {
+                this.close_mix_editor(cx);
             } else if k.key == "escape" && this.page == Page::Settings {
                 this.close_settings(cx);
             }
@@ -546,6 +568,13 @@ impl HomeView {
             audio_loading: false,
             play_request_id: 0,
             video_id_cache: HashMap::new(),
+            cached_tracks: Vec::new(),
+            cached_bytes: 0,
+            cached_rev: 0,
+            shuffle_next: None,
+            saving_ahead: false,
+            failed_in_a_row: 0,
+            confirm_clear_cache: false,
             resolved_artists_cache: HashMap::new(),
             yt_connected: youtube::is_youtube_connected(),
             yt_auth_challenge: None,
@@ -625,6 +654,9 @@ impl HomeView {
             viewport_w: 1160.0,
             viewport_h: 740.0,
             playlist_search_input,
+            mixing: Default::default(),
+            ordering: Default::default(),
+            page_scroll: Default::default(),
             play_history: Vec::new(),
             playlist_tracks: Vec::new(),
             taste_log: Default::default(),
@@ -641,6 +673,7 @@ impl HomeView {
             hover_card: None,
             like_pop: None,
             toast_rev: 0,
+            discord_shown: None,
             shown_page: Some(Page::Home),
             stops_cache: RefCell::new(HashMap::new()),
             _shortcuts,
@@ -649,10 +682,22 @@ impl HomeView {
         };
 
         this.ensure_user_avatar_loaded(cx);
+        this.restore_home(cx);
         this.load_initial_data(cx);
         this.start_playback_ticker(cx);
         this.check_for_updates(false, cx);
         this
+    }
+
+    /// The server knows this session. Loads again what could not be loaded while `offline`.
+    pub fn session_confirmed(&mut self, user: UserProfile, offline: bool, cx: &mut Context<Self>) {
+        self.user = user;
+        self.sync_settings_inputs(cx);
+        self.ensure_user_avatar_loaded(cx);
+        if offline {
+            self.load_initial_data(cx);
+        }
+        cx.notify();
     }
 
     pub fn set_session(&mut self, token: String, user: UserProfile, cx: &mut Context<Self>) {
@@ -760,6 +805,7 @@ impl Render for HomeView {
                                             .min_w_0()
                                             .h_full()
                                             .overflow_y_scroll()
+                                            .track_scroll(&self.page_scroll)
                                             .child(
                                                 div()
                                                     .w_full()
@@ -816,165 +862,12 @@ impl Render for HomeView {
             .when_some(self.context_menu.clone(), |d, menu| {
                 d.child(self.render_context_menu(menu, cx))
             })
-            // Animated Update Available Notification Prompt (GitHub Releases)
-            .when_some(
-                self.available_update
-                    .clone()
-                    .filter(|_| !self.update_dismissed),
-                |d, upd| {
-                    let rev = self.update_anim_rev;
-                    let downloading = self.update_downloading;
-                    let ver = upd.version.clone();
-                    let notes = if upd.release_notes.is_empty() {
-                        "A new version of Loom Desktop is ready to install.".to_string()
-                    } else {
-                        upd.release_notes.clone()
-                    };
-                    d.child(
-                        div()
-                            .id("update-avail-popup")
-                            .absolute()
-                            .bottom(px(112.0))
-                            .right(px(24.0))
-                            .w(px(368.0))
-                            .p(px(18.0))
-                            .rounded(px(14.0))
-                            .bg(color(BG_WHITE))
-                            .border_1()
-                            .border_color(color(BRAND_PRIMARY))
-                            .shadow(vec![
-                                make_shadow(0x111114, 0.22, 12.0, 32.0),
-                                make_shadow(BRAND_PRIMARY, 0.14, 4.0, 16.0),
-                            ])
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .justify_between()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_row()
-                                            .items_start()
-                                            .gap(px(10.0))
-                                            .child(
-                                                div()
-                                                    .size(px(36.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(10.0))
-                                                    .bg(color(BRAND_TINT))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        svg()
-                                                            .path("icons/import.svg")
-                                                            .size(px(17.0))
-                                                            .text_color(color(BRAND_PRIMARY)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(3.0))
-                                                    .child(
-                                                        div()
-                                                            .font_family(FONT_DISPLAY)
-                                                            .text_size(px(15.0))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(color(TEXT_PRIMARY))
-                                                            .child(format!(
-                                                                "Update available • v{ver}"
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .line_height(px(17.0))
-                                                            .text_color(color(TEXT_SECONDARY))
-                                                            .child(notes),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("update-popup-close")
-                                            .size(px(24.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(7.0))
-                                            .hover(|s| s.bg(color(BG_SUBTLE)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _win, cx| {
-                                                this.update_dismissed = true;
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path("icons/x.svg")
-                                                    .size(px(12.0))
-                                                    .text_color(color(TEXT_MUTED)),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(
-                                        self.render_secondary_btn(
-                                            "update-later-btn",
-                                            "Later",
-                                            None,
-                                        )
-                                        .h(px(34.0))
-                                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                                            this.update_dismissed = true;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        self.render_primary_btn(
-                                            "update-install-btn",
-                                            if downloading {
-                                                "Downloading..."
-                                            } else {
-                                                "Download & Install"
-                                            },
-                                            Some("icons/import.svg"),
-                                        )
-                                        .h(px(34.0))
-                                        .on_click(cx.listener(|this, _ev, _win, cx| {
-                                            this.install_available_update(cx);
-                                        })),
-                                    ),
-                            )
-                            .with_animation(
-                                ElementId::Name(format!("upd-pop-{rev}").into()),
-                                Animation::new(Duration::from_millis(240)),
-                                |el, delta| {
-                                    let ease = 1.0 - (1.0 - delta).powi(3);
-                                    el.opacity(ease).mb(px((1.0 - ease) * -14.0))
-                                },
-                            ),
-                    )
-                },
-            )
+            .when_some(self.mixing.editor.clone().filter(|_| !self.lyrics_open && !self.visual_open), |d, ed| {
+                d.child(self.render_mix_editor(ed, cx))
+            })
+            .when_some(self.available_update.clone().filter(|_| !self.update_dismissed), |d, upd| {
+                d.child(self.render_update_card(&upd, cx))
+            })
             // Animated YouTube Reliability Popup when a track skips prematurely
             .when(self.yt_skip_prompt_open && !self.yt_connected, |d| {
                 let rev = self.yt_skip_prompt_rev;
@@ -1031,6 +924,7 @@ impl Render for HomeView {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .flex()
                                                 .flex_col()
                                                 .gap(px(3.0))
@@ -1125,42 +1019,52 @@ impl Render for HomeView {
                         ),
                 )
             })
-            // Floating Toast notification
+            // Short messages, centred above the player
             .when_some(self.toast.clone(), |d, (msg, is_err)| {
+                let (surface, ink) = crate::theme::toast_colors();
                 d.child(
                     div()
                         .absolute()
                         .bottom(px(112.0))
-                        .right(px(24.0))
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .rounded(px(12.0))
-                        .bg(if is_err {
-                            color(DANGER)
-                        } else {
-                            color(TEXT_PRIMARY)
-                        })
-                        .shadow(vec![make_shadow(0x111114, 0.22, 6.0, 18.0)])
+                        .left_0()
+                        .right_0()
+                        .px(px(24.0))
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
+                        .justify_center()
                         .child(
                             div()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(if is_err {
-                                    color(TEXT_ON_BRAND)
-                                } else {
-                                    color(SUCCESS)
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(color(TEXT_ON_BRAND))
-                                .child(msg),
+                                .max_w(px(520.0))
+                                .px(px(16.0))
+                                .py(px(11.0))
+                                .rounded(px(12.0))
+                                .bg(surface)
+                                .border_1()
+                                .border_color(color_alpha(0xFFFFFF14))
+                                .shadow(vec![make_shadow(0x111114, 0.26, 8.0, 24.0)])
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    svg()
+                                        .path(if is_err { "icons/x.svg" } else { "icons/check.svg" })
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .text_color(if is_err {
+                                            crate::theme::raw_color(0xFF7B72)
+                                        } else {
+                                            crate::theme::raw_color(crate::theme::current_accent_rgb())
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(13.0))
+                                        .line_height(px(18.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(ink)
+                                        .child(msg),
+                                ),
                         )
                         .with_spring(
                             ElementId::Name(format!("toast-{}", self.toast_rev).into()),
@@ -1172,7 +1076,141 @@ impl Render for HomeView {
     }
 }
 
+/// Release notes as short plain lines: no markdown, no bare links.
+fn plain_notes(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter(|l| !l.contains("Full Changelog") && !l.trim_start().starts_with('#'))
+        .map(|l| {
+            let l = l.trim().trim_start_matches(['*', '-', '>']).replace(['*', '`'], "");
+            let words: Vec<&str> = l.split_whitespace().take_while(|w| !w.starts_with("http")).collect();
+            words.join(" ").trim_end_matches(" in").trim_end_matches(':').to_string()
+        })
+        .filter(|l| l.chars().count() > 2)
+        .take(4)
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn release_notes_become_plain_lines() {
+    assert!(plain_notes("**Full Changelog**: https://github.com/a/b/compare/v1...v2").is_empty());
+    assert_eq!(plain_notes("## New\n* **Mixes** between songs\n- Fix `seek` by @a in https://x.y/1\n\n"), ["Mixes between songs", "Fix seek by @a"]);
+}
+
 impl HomeView {
+    fn render_update_card(&self, upd: &crate::updater::UpdateInfo, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const W: f32 = 352.0;
+        let rev = self.update_anim_rev;
+        let busy = self.update_downloading;
+        let notes = plain_notes(&upd.release_notes);
+        let cloth = crate::theme::accent_deep_rgb();
+        let later = |this: &mut Self, cx: &mut Context<Self>| {
+            this.update_dismissed = true;
+            cx.notify();
+        };
+        div()
+            .id("update-avail-popup")
+            .absolute()
+            .bottom(px(112.0))
+            .right(px(24.0))
+            .w(px(W))
+            .rounded(px(18.0))
+            .overflow_hidden()
+            .occlude()
+            .bg(shell::raised())
+            .shadow(vec![make_shadow(0x111114, 0.26, 16.0, 44.0)])
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .h(px(116.0))
+                    .w_full()
+                    .rounded_t(px(18.0))
+                    .overflow_hidden()
+                    .bg(crate::theme::raw_color(cloth))
+                    .child(
+                        img(woven("saved", 116.0, 116.0, Tint::Over(cloth)))
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .size(px(116.0))
+                            .rounded_tr(px(18.0)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(20.0))
+                            .bottom(px(16.0))
+                            .text_color(crate::theme::raw_color(0xFFEBD9))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_size(px(13.0)).opacity(0.85).child("New version of Loom"))
+                            .child(
+                                div()
+                                    .font_family(FONT_DISPLAY)
+                                    .text_size(px(34.0))
+                                    .line_height(px(38.0))
+                                    .font_weight(gpui::FontWeight::EXTRA_BOLD)
+                                    .child(upd.version.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
+                            .text_color(color(TEXT_SECONDARY))
+                            .when(notes.is_empty(), |d| {
+                                d.child("It downloads in the background, then Loom closes to install it.")
+                            })
+                            .children(notes.into_iter().map(|n| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(9.0))
+                                    .child(div().mt(px(7.0)).size(px(5.0)).flex_shrink_0().rounded_full().bg(color(BRAND_PRIMARY)))
+                                    .child(div().flex_1().min_w_0().line_clamp(2).child(n))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(
+                                self.render_primary_btn(
+                                    "update-install-btn",
+                                    if busy { "Downloading…" } else { "Update now" },
+                                    None,
+                                )
+                                .flex_1()
+                                .justify_center()
+                                .when(busy, |d| d.opacity(0.6))
+                                .on_click(cx.listener(|this, _ev, _win, cx| this.install_available_update(cx))),
+                            )
+                            .child(
+                                self.render_secondary_btn("update-later-btn", "Later", None)
+                                    .on_click(cx.listener(move |this, _ev, _win, cx| later(this, cx))),
+                            ),
+                    ),
+            )
+            .with_spring(
+                ElementId::Name(format!("upd-pop-{rev}").into()),
+                motion::lively(1.0).from(0.0),
+                |el, x| el.opacity(x.clamp(0.0, 1.0)).bottom(px(112.0 - (1.0 - x) * 30.0)),
+            )
+    }
+
     /// Follows the pointer for the whole window. Element listeners stay silent under the dock and
     /// the popovers, which would leave a slider stuck to a pointer that has let go.
     fn pointer_watch(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1188,6 +1226,7 @@ impl HomeView {
                                 this.drag_slider(ev.position, cx);
                             } else {
                                 this.release_sliders(cx);
+                                this.leave_sliders(ev.position, cx);
                             }
                         });
                     }
@@ -1229,13 +1268,26 @@ impl HomeView {
         }
     }
 
-    fn release_sliders(&mut self, cx: &mut Context<Self>) {
-        let held = self.seeking
+    /// Same reason: a slider the pointer has left goes back to its thin shape.
+    fn leave_sliders(&mut self, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let over = |b: Option<Bounds<Pixels>>| b.is_some_and(|b| b.contains(&at));
+        let (seek, vol) = (self.seek_hover && over(self.seek_bounds), self.vol_hover && over(self.volume_bounds));
+        if (seek, vol) != (self.seek_hover, self.vol_hover) {
+            (self.seek_hover, self.vol_hover) = (seek, vol);
+            cx.notify();
+        }
+    }
+
+    fn holds_slider(&self) -> bool {
+        self.seeking
             || self.dragging_volume
             || self.dragging_speed
             || self.dragging_pitch
-            || self.dragging_eq_band.is_some();
-        if held {
+            || self.dragging_eq_band.is_some()
+    }
+
+    fn release_sliders(&mut self, cx: &mut Context<Self>) {
+        if self.holds_slider() {
             self.seeking = false;
             self.dragging_volume = false;
             self.dragging_speed = false;
@@ -1255,6 +1307,7 @@ impl HomeView {
             Page::ExternalPlaylist(_) => self.render_collection_page(false, cx).into_any_element(),
             Page::Library => self.render_library_page(cx).into_any_element(),
             Page::LikedSongs => self.render_liked_songs_page(cx).into_any_element(),
+            Page::CachedSongs => self.render_cached_songs_page(cx).into_any_element(),
             Page::Playlist(_) => self.render_playlist_page(cx).into_any_element(),
             Page::Import => self.render_import_page(cx).into_any_element(),
             Page::Wrapped => self.render_wrapped_page(cx).into_any_element(),

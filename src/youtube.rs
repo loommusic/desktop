@@ -3000,13 +3000,11 @@ mod tests {
             let (vid, resolved, bytes, _) =
                 resolve_track_audio_with_fallback(&track, None, "high")
                     .expect("should resolve & download audio with fallback");
-            let mut source = crate::audio::SymphoniaSource::from_bytes(bytes.clone())
+            let source = crate::audio::SymphoniaSource::from_bytes(bytes.clone())
                 .expect("SymphoniaSource should decode stream");
-            use rodio::Source;
-            let sr = source.sample_rate() as f64;
-            let ch = source.channels() as f64;
-            let total_samples = source.by_ref().count();
-            let decoded_secs = total_samples as f64 / (sr * ch);
+            let (sr, ch) = (source.sample_rate as f64, source.channels);
+            let frames = crate::audio::decode(bytes.clone()).expect("should decode").len();
+            let decoded_secs = frames as f64 / crate::transitions::RATE as f64;
             println!(
                 "[{title} - {artist}] vid={vid} client={} partial={} sr={sr}Hz ch={ch} bytes={} decoded={:.2}s",
                 resolved.client_used,

@@ -85,6 +85,8 @@ pub fn save_session(session: &StoredSession) {
 }
 
 pub fn clear_session() {
+    crate::mixes::forget_home();
+    crate::audio_cache::clear();
     if let Some(path) = session_file_path() {
         let _ = fs::remove_file(path);
     }
@@ -177,6 +179,29 @@ pub fn register_with_password(
     Ok((parsed.token, parsed.user))
 }
 
+/// Is the stored session still good? Only the server can refuse it: a dead connection proves nothing.
+pub enum SessionCheck {
+    Valid(UserProfile),
+    Refused,
+    Offline,
+}
+
+pub fn check_session(token: &str) -> SessionCheck {
+    let call = agent()
+        .get(&format!("{DEFAULT_API_URL}/me"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call();
+    let Ok(mut res) = call else { return SessionCheck::Offline };
+    match res.status().as_u16() {
+        401 | 403 => SessionCheck::Refused,
+        200..300 => {
+            let text = res.body_mut().read_to_string().unwrap_or_default();
+            serde_json::from_str::<MeResponse>(&text).map_or(SessionCheck::Offline, |m| SessionCheck::Valid(m.user))
+        }
+        _ => SessionCheck::Offline,
+    }
+}
+
 pub fn fetch_me(token: &str) -> Result<UserProfile, String> {
     let url = format!("{DEFAULT_API_URL}/me");
     let mut res = agent()
@@ -206,7 +231,7 @@ pub fn logout_remote(token: &str) {
     clear_session();
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiTrack {
     pub id: String,
     pub title: String,
@@ -484,6 +509,34 @@ pub fn remove_track_from_playlist(
         return Err(extract_error(&text, "Failed to remove track."));
     }
     Ok(())
+}
+
+/// Moves one item of a playlist.
+pub fn move_in_playlist(token: &str, playlist_id: &str, from: usize, to: usize) -> Result<(), String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}/reorder");
+    patch_order(token, &url, serde_json::json!({ "fromIndex": from, "toIndex": to })).map(|_| ())
+}
+
+/// Saves the whole order at once. False when the server does not know how to do it yet.
+pub fn order_playlist(token: &str, playlist_id: &str, item_ids: &[String]) -> Result<bool, String> {
+    let url = format!("{DEFAULT_API_URL}/playlists/{playlist_id}/order");
+    patch_order(token, &url, serde_json::json!({ "itemIds": item_ids }))
+}
+
+/// False when there is nothing at this address.
+fn patch_order(token: &str, url: &str, body: serde_json::Value) -> Result<bool, String> {
+    let mut res = agent()
+        .patch(url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_json(&body)
+        .map_err(|e| format!("Network error: {e}"))?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().unwrap_or_default();
+    match status {
+        200..300 => Ok(true),
+        404 if text.contains("Route ") => Ok(false),
+        _ => Err(extract_error(&text, "The new order could not be saved.")),
+    }
 }
 
 pub fn delete_playlist(token: &str, playlist_id: &str) -> Result<(), String> {
@@ -1098,6 +1151,37 @@ fn detect_image_format(bytes: &[u8]) -> gpui::ImageFormat {
     }
 }
 
+/// FNV-1a: the same file name from one launch to the next.
+pub fn stable_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn cover_file(url: &str) -> Option<PathBuf> {
+    let dir = data_dir()?.join("covers");
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{:016x}.img", stable_hash(url))))
+}
+
+/// Keeps the saved covers under 200 MB, oldest out first.
+pub fn trim_covers() {
+    let Some(dir) = data_dir().map(|d| d.join("covers")) else { return };
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok().map(|m| (m.modified().ok(), m.len(), e.path())))
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, len, path) in files {
+        if total <= 200 * 1024 * 1024 {
+            break;
+        }
+        total -= len;
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub fn fetch_remote_image(url: &str) -> Result<(gpui::ImageFormat, Vec<u8>), String> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (_, b64) = rest
@@ -1107,6 +1191,12 @@ pub fn fetch_remote_image(url: &str) -> Result<(gpui::ImageFormat, Vec<u8>), Str
         if bytes.len() < 12 {
             return Err("Empty data URL image".to_string());
         }
+        return Ok((detect_image_format(&bytes), bytes));
+    }
+
+    // Covers never change behind their address. Pictures from our own server do.
+    let saved = (!url.starts_with(DEFAULT_API_URL)).then(|| cover_file(url)).flatten();
+    if let Some(bytes) = saved.as_ref().and_then(|p| fs::read(p).ok()).filter(|b| b.len() >= 12) {
         return Ok((detect_image_format(&bytes), bytes));
     }
 
@@ -1124,6 +1214,12 @@ pub fn fetch_remote_image(url: &str) -> Result<(gpui::ImageFormat, Vec<u8>), Str
         .map_err(|e| format!("Image read error: {e}"))?;
     if bytes.len() < 12 {
         return Err("Empty image".to_string());
+    }
+    if let Some(path) = saved {
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(tmp, path);
+        }
     }
     Ok((detect_image_format(&bytes), bytes))
 }

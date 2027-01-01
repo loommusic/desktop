@@ -121,6 +121,30 @@ pub fn current_accent_rgb() -> u32 {
     ACCENT_RGB.load(Ordering::Relaxed)
 }
 
+/// Small floating messages: dark ink on a light page, a raised surface in dark mode.
+pub fn toast_colors() -> (Rgba, Rgba) {
+    if is_dark_mode() { (raw_color(0x2C2C33), raw_color(0xF4F4F6)) } else { (raw_color(TEXT_PRIMARY), raw_color(0xFFFFFF)) }
+}
+
+/// The accent dyed almost black: second cloth colour, next to the accent itself.
+pub fn accent_deep_rgb() -> u32 {
+    let mix = |shift: u32| {
+        let (a, b) = ((current_accent_rgb() >> shift) & 0xFF, (0x1A0E0Au32 >> shift) & 0xFF);
+        ((a + b * 4) / 5) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+/// The same cloth washed out, for threads that run behind a title.
+pub fn accent_washed_rgb() -> u32 {
+    let mix = |shift: u32| {
+        let c = (accent_deep_rgb() >> shift) & 0xFF;
+        let page = if is_dark_mode() { 0x17 } else { 0xFF };
+        ((c * 2 + page * 3) / 5) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
 pub fn set_accent_rgb(accent: u32) {
     ACCENT_RGB.store(accent & 0xFFFFFF, Ordering::Relaxed);
     save_appearance();

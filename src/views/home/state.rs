@@ -677,6 +677,7 @@ impl HomeView {
             Page::Album(id) | Page::ExternalPlaylist(id) => {
                 self.fetch_collection_detail(id, cx);
             }
+            Page::LikedSongs => self.hear_source("liked".into(), cx),
             _ => {}
         }
         cx.notify();
@@ -717,6 +718,7 @@ impl HomeView {
         }
         self.image_inflight.insert(url.to_string());
         let url_owned = url.to_string();
+        let failed_url = url_owned.clone();
         let task = cx.background_executor().spawn(async move {
             let (format, bytes) = api::fetch_remote_image(&url_owned)?;
             let ambient = if build_ambient {
@@ -753,7 +755,10 @@ impl HomeView {
                     }
                     cx.notify();
                 }
-                Err(_) => {}
+                // Free to be asked for again, once back online for example.
+                Err(_) => {
+                    view.image_inflight.remove(&failed_url);
+                }
             });
         })
         .detach();
@@ -786,16 +791,182 @@ impl HomeView {
         out
     }
 
+    fn preload_playlist_covers(&mut self, cx: &mut Context<Self>) {
+        let mut urls: Vec<String> = self.playlists.iter().filter_map(|p| p.cover_url.clone()).collect();
+        urls.extend(self.playlist_covers.values().flatten().cloned());
+        for u in urls {
+            self.ensure_image_loaded(&u, false, cx);
+        }
+    }
+
+    fn preload_home_covers(&mut self, cx: &mut Context<Self>) {
+        for list in [self.recommendations.clone(), self.recent_tracks.clone(), self.liked_tracks.clone()] {
+            self.preload_track_covers(&list, cx);
+        }
+    }
+
+    /// Shows the app as it was left, before any answer from the network.
+    pub(super) fn restore_home(&mut self, cx: &mut Context<Self>) {
+        self.sync_cached(cx);
+        let home = crate::mixes::load_home();
+        if home.user.as_ref().map(|u| &u.id) != Some(&self.user.id) {
+            return;
+        }
+        self.playlists = home.playlists;
+        self.playlist_covers = home.playlist_covers;
+        self.playlist_counts = home.playlist_counts;
+        self.playlist_tracks = home.playlist_tracks;
+        self.liked_ids = home.liked.iter().map(|t| t.id.clone()).collect();
+        self.liked_tracks = home.liked;
+        self.recent_tracks = Self::dedup_tracks(home.history.clone());
+        self.recent_tracks.truncate(50);
+        self.play_history = home.history;
+        self.recommendations = home.recommendations;
+        self.queue = home.queue;
+        self.taste_log = crate::mixes::load_log(&self.user.id);
+        self.mixing.settings = crate::mixes::load_mixing(&self.user.id);
+        self.daily = crate::mixes::load_daily(&self.user.id);
+        if let Some(track) = home.current {
+            if let Some(url) = &track.cover_url {
+                self.ensure_image_loaded(url, true, cx);
+            }
+            self.fetch_lyrics_for(&track, cx);
+            self.current_track = Some(track);
+        }
+        self.preload_playlist_covers(cx);
+        self.preload_home_covers(cx);
+        self.refresh_picks(cx);
+    }
+
+    pub(super) fn save_home(&self, cx: &mut Context<Self>) {
+        let home = crate::mixes::HomeSnapshot {
+            user: Some(self.user.clone()),
+            playlists: self.playlists.clone(),
+            playlist_covers: self.playlist_covers.clone(),
+            playlist_counts: self.playlist_counts.clone(),
+            playlist_tracks: self.playlist_tracks.clone(),
+            liked: self.liked_tracks.clone(),
+            history: self.play_history.clone(),
+            recommendations: self.recommendations.clone(),
+            current: self.current_track.clone(),
+            queue: self.queue.iter().take(200).cloned().collect(),
+        };
+        cx.background_executor().spawn(async move { crate::mixes::save_home(&home) }).detach();
+    }
+
+    // ─── Songs Kept On This Computer ────────────────────────────────────────────
+
+    pub(super) fn sync_cached(&mut self, cx: &mut Context<Self>) {
+        let rev = audio_cache::revision();
+        if rev == self.cached_rev {
+            return;
+        }
+        self.cached_rev = rev;
+        self.cached_tracks = audio_cache::tracks();
+        self.cached_bytes = audio_cache::used_bytes();
+        // Also saves the covers, for when there is no connection.
+        self.preload_track_covers(&self.cached_tracks.clone(), cx);
+        cx.notify();
+    }
+
+    fn load_in_background(&self, track: ApiTrack, cx: &mut Context<Self>) -> gpui::Task<bool> {
+        let (token, quality) = (self.token.clone(), self.settings_audio_quality.clone());
+        let vid = self.known_video(&track.id);
+        cx.background_executor()
+            .spawn(async move { audio_cache::contains(&track.id) || audio_cache::load(&token, &track, vid, &quality).is_ok() })
+    }
+
+    pub(super) fn known_video(&self, id: &str) -> Option<String> {
+        self.video_id_cache.get(id).cloned().or_else(|| id.strip_prefix("yt:").map(String::from))
+    }
+
+    /// Downloads the two songs that come next while the current one plays: skipping is instant.
+    pub(super) fn load_next_ahead(&mut self, cx: &mut Context<Self>) {
+        if self.remote_target_id.is_some() || self.repeat {
+            return;
+        }
+        let Some(next) = self.next_track() else { return };
+        let after = self
+            .queue
+            .iter()
+            .position(|t| t.id == next.id)
+            .and_then(|i| self.queue.get(i + 1))
+            .filter(|_| !self.shuffle)
+            .cloned();
+        let req_id = self.play_request_id;
+        cx.spawn(async move |this, cx| {
+            for track in std::iter::once(next).chain(after) {
+                let Ok(Some(job)) = this.update(cx, |view, cx| {
+                    (view.play_request_id == req_id).then(|| view.load_in_background(track, cx))
+                }) else {
+                    return;
+                };
+                job.await;
+                let _ = this.update(cx, |view, cx| view.sync_cached(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Quietly saves the songs most likely to be played next: quick picks, the start of each mix,
+    /// the latest likes. One at a time, and never while a song is being waited for.
+    pub(super) fn start_saving_ahead(&mut self, cx: &mut Context<Self>) {
+        if self.saving_ahead {
+            return;
+        }
+        self.saving_ahead = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            let wanted = this.update(cx, |view, _| {
+                let picks = view.picks.iter().map(|p| p.track.clone());
+                let mixes = view.daily.mixes.iter().flat_map(|m| m.tracks.iter().take(4).cloned());
+                let liked = view.liked_tracks.iter().take(15).cloned();
+                let mut list = Self::dedup_tracks(picks.chain(mixes).chain(liked).collect());
+                list.retain(|t| !audio_cache::contains(&t.id));
+                list.truncate(30);
+                list
+            });
+            for track in wanted.unwrap_or_default() {
+                while this.update(cx, |view, _| view.audio_loading).unwrap_or(false) {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
+                if !audio_cache::has_room_ahead() {
+                    break;
+                }
+                let Ok(job) = this.update(cx, |view, cx| view.load_in_background(track, cx)) else { return };
+                job.await;
+                let _ = this.update(cx, |view, cx| view.sync_cached(cx));
+                cx.background_executor().timer(Duration::from_millis(2500)).await;
+            }
+            let _ = this.update(cx, |view, _| view.saving_ahead = false);
+        })
+        .detach();
+    }
+
     pub(super) fn load_initial_data(&mut self, cx: &mut Context<Self>) {
         let token = self.token.clone();
         self.taste_log = crate::mixes::load_log(&self.user.id);
+        self.mixing.settings = crate::mixes::load_mixing(&self.user.id);
         self.daily = crate::mixes::load_daily(&self.user.id);
         self.mixes_tried = None;
         let task = cx.background_executor().spawn(async move {
-            let playlists = api::fetch_playlists(&token).unwrap_or_default();
-            let likes = api::fetch_likes(&token).unwrap_or_default();
-            let history = api::fetch_history(&token).unwrap_or_default();
-            let recs = api::fetch_recommendations(&token).unwrap_or_default();
+            // All at once. What fails stays as it was on screen.
+            let (playlists, likes, history, recs, accounts, devices) = std::thread::scope(|s| {
+                let playlists = s.spawn(|| api::fetch_playlists(&token).ok());
+                let likes = s.spawn(|| api::fetch_likes(&token).ok());
+                let history = s.spawn(|| api::fetch_history(&token).ok());
+                let recs = s.spawn(|| api::fetch_recommendations(&token).ok());
+                let accounts = s.spawn(|| api::fetch_oauth_accounts(&token).unwrap_or_default());
+                let devices = s.spawn(|| api::fetch_connect_devices(&token).unwrap_or_default());
+                (
+                    playlists.join().ok().flatten(),
+                    likes.join().ok().flatten(),
+                    history.join().ok().flatten(),
+                    recs.join().ok().flatten(),
+                    accounts.join().unwrap_or_default(),
+                    devices.join().unwrap_or_default(),
+                )
+            });
 
             // Preload first 4 unique cover URLs + track counts for every playlist (Spotify-style 2×2 mosaics!)
             let mut pl_covers_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -804,6 +975,7 @@ impl HomeView {
             let details: Vec<_> = std::thread::scope(|scope| {
                 let jobs: Vec<_> = playlists
                     .iter()
+                    .flatten()
                     .take(12)
                     .map(|pl| {
                         let token = &token;
@@ -829,8 +1001,6 @@ impl HomeView {
                 pl_covers_map.insert(pl.id.clone(), uniq);
             }
 
-            let accounts = api::fetch_oauth_accounts(&token).unwrap_or_default();
-            let devices = api::fetch_connect_devices(&token).unwrap_or_default();
             (
                 playlists,
                 pl_covers_map,
@@ -857,21 +1027,20 @@ impl HomeView {
                 devices,
             ) = task.await;
             let _ = this.update(cx, |view, cx| {
-                let mut all_pl_urls: Vec<String> =
-                    playlists.iter().filter_map(|p| p.cover_url.clone()).collect();
-                for urls in pl_covers_map.values() {
-                    all_pl_urls.extend(urls.iter().cloned());
+                if let Some(playlists) = playlists {
+                    view.playlists = playlists;
+                    view.playlist_tracks = pl_tracks;
                 }
-                view.playlists = playlists;
-                view.playlist_covers = pl_covers_map;
-                view.playlist_counts = pl_counts_map;
-                for u in all_pl_urls {
-                    view.ensure_image_loaded(&u, false, cx);
-                }
+                // Merged: a playlist whose details did not load keeps its cover.
+                view.playlist_covers.extend(pl_covers_map);
+                view.playlist_counts.extend(pl_counts_map);
+                view.preload_playlist_covers(cx);
 
-                view.liked_ids.clear();
-                view.liked_tracks.clear();
-                for like in likes {
+                if likes.is_some() {
+                    view.liked_ids.clear();
+                    view.liked_tracks.clear();
+                }
+                for like in likes.unwrap_or_default() {
                     view.liked_ids.insert(like.target_id.clone());
                     let title = like
                         .metadata
@@ -914,21 +1083,23 @@ impl HomeView {
                     });
                 }
 
+                crate::mix_store::arrange(&mut view.liked_tracks, &view.mixing.settings.liked_order, true, |t| &t.id);
+
                 // Deduplicate Recently Played so the same song never repeats 150 times!
-                view.recent_tracks = Self::dedup_tracks(history.clone());
-                view.recent_tracks.truncate(50);
-                view.play_history = history;
-                view.playlist_tracks = pl_tracks;
-                view.recommendations = Self::dedup_tracks(recs);
+                if let Some(history) = history {
+                    // A song started while this was loading is not in the answer yet.
+                    let playing = view.current_track.clone().filter(|_| view.is_playing);
+                    view.recent_tracks = Self::dedup_tracks(playing.into_iter().chain(history.iter().cloned()).collect());
+                    view.recent_tracks.truncate(50);
+                    view.play_history = history;
+                }
+                if let Some(recs) = recs {
+                    view.recommendations = Self::dedup_tracks(recs);
+                }
                 view.oauth_accounts = accounts;
                 view.connect_devices = devices;
 
-                let rec_c = view.recommendations.clone();
-                let hist_c = view.recent_tracks.clone();
-                let liked_c = view.liked_tracks.clone();
-                view.preload_track_covers(&rec_c, cx);
-                view.preload_track_covers(&hist_c, cx);
-                view.preload_track_covers(&liked_c, cx);
+                view.preload_home_covers(cx);
 
                 if view.current_track.is_none() {
                     if let Some(first) = view
@@ -955,6 +1126,8 @@ impl HomeView {
                 }
                 view.refresh_picks(cx);
                 view.refresh_daily(cx);
+                view.save_home(cx);
+                view.start_saving_ahead(cx);
                 cx.emit(HomeViewEvent::InitialDataLoaded);
                 cx.notify();
             });
@@ -1236,6 +1409,13 @@ impl HomeView {
                     }
                 }
 
+                view.step_mix(cx);
+                view.sync_discord(false);
+                // The system may have kept the release of the button to itself.
+                if view.holds_slider() && !mouse_button_down() {
+                    view.release_sliders(cx);
+                }
+
                 if view.audio.take_finished() {
                     let expected_dur = view
                         .current_track
@@ -1359,6 +1539,24 @@ impl HomeView {
             }
         })
         .detach();
+    }
+
+    /// Tells Discord about the current song when something changed: song, pause, jump.
+    pub(super) fn sync_discord(&mut self, force: bool) {
+        let playing = self.current_track.clone().filter(|_| self.is_playing && crate::discord::enabled());
+        let next = playing.map(|track| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            crate::discord::Playing { track, started_ms: now.saturating_sub(self.position_ms) }
+        });
+        let same = match (&next, &self.discord_shown) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.track.id == b.track.id && a.started_ms.abs_diff(b.started_ms) < 3_000,
+            _ => false,
+        };
+        if !same || force {
+            self.discord_shown = next.clone();
+            crate::discord::show(next);
+        }
     }
 
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -1700,7 +1898,8 @@ impl HomeView {
             let _ = this.update(cx, |view, cx| {
                 view.playlist_loading = false;
                 match result {
-                    Ok((pl, items)) => {
+                    Ok((pl, mut items)) => {
+                        view.keep_wanted_order(&pl.id, &mut items);
                         if let Some(url) = &pl.cover_url {
                             view.ensure_image_loaded(url, false, cx);
                         }
@@ -1720,8 +1919,10 @@ impl HomeView {
                         }
                         view.playlist_covers.insert(pl.id.clone(), uniq);
                         view.playlist_counts.insert(pl.id.clone(), items.len());
+                        let source = pl.id.clone();
                         view.active_playlist = Some(pl);
                         view.active_playlist_items = items;
+                        view.hear_source(source, cx);
                     }
                     Err(e) => {
                         view.show_toast(e, true, cx);
@@ -1835,6 +2036,7 @@ impl HomeView {
         };
         let playlist_id = pl.id.clone();
         self.active_playlist_items.retain(|i| i.id != item_id);
+        self.forget_in_orders(&item_id);
         cx.notify();
 
         let token = self.token.clone();
@@ -1849,4 +2051,19 @@ impl HomeView {
         })
         .detach();
     }
+}
+
+#[cfg(windows)]
+fn mouse_button_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    // Either physical button: left and right may be swapped in the system settings.
+    unsafe { GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 }
+}
+
+#[cfg(not(windows))]
+fn mouse_button_down() -> bool {
+    true
 }

@@ -203,9 +203,13 @@ impl HomeView {
         let token = self.token.clone();
         let title = track.title.clone();
         self.show_toast(format!("Reporting \"{title}\"..."), false, cx);
+        self.video_id_cache.remove(&track.id);
         let task = cx
             .background_executor()
-            .spawn(async move { api::report_wrong_audio(&token, &track) });
+            .spawn(async move {
+                audio_cache::remove(&track.id);
+                api::report_wrong_audio(&token, &track)
+            });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |view, cx| match res {
@@ -331,7 +335,9 @@ impl HomeView {
     pub(super) fn poll_import_job(&mut self, job_id: String, cx: &mut Context<Self>) {
         let token = self.token.clone();
         cx.spawn(async move |this, cx| {
-            for _ in 0..45 {
+            // Large playlists take several minutes: follow the job for up to an hour.
+            let mut errors = 0;
+            for _ in 0..1800 {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let t = token.clone();
                 let jid = job_id.clone();
@@ -346,18 +352,26 @@ impl HomeView {
                             let finished = job.status == "completed" || job.status == "failed";
                             let target_pid = job.target_playlist_id.clone();
                             let status = job.status.clone();
+                            let partial = job.error.is_some();
+                            errors = 0;
                             view.import_job = Some(job);
                             if status == "completed" {
                                 view.show_toast("Playlist imported!", false, cx);
                                 view.load_initial_data(cx);
-                                if let Some(pid) = target_pid {
-                                    view.open_playlist(pid, cx);
+                                // Stay on the import page when it has a warning to show.
+                                if let Some(pid) = target_pid.filter(|_| !partial) {
+                                    if view.page == Page::Import {
+                                        view.open_playlist(pid, cx);
+                                    }
                                 }
                             }
                             cx.notify();
                             finished
                         }
-                        Err(_) => true,
+                        Err(_) => {
+                            errors += 1;
+                            errors >= 5
+                        }
                     })
                     .unwrap_or(true);
                 if done {
@@ -589,119 +603,31 @@ impl HomeView {
 
     pub(super) fn play_track_local(
         &mut self,
-        mut track: ApiTrack,
+        track: ApiTrack,
         new_queue: Option<Vec<ApiTrack>>,
         cx: &mut Context<Self>,
     ) {
-        // Immediately split combined artist strings / extract "(feat. ...)" from title or cache
-        let parsed = youtube::extract_feat_artists(&track.title, &track.artists);
-        if parsed.len() > track.artists.len() {
-            track.artists = parsed;
-        }
-        if let Some(cached_artists) = self.resolved_artists_cache.get(&track.id) {
-            if cached_artists.len() > track.artists.len() {
-                track.artists = cached_artists.clone();
-            }
-        }
         if let Some(q) = new_queue {
-            self.queue = q;
+            self.take_queue(q);
         }
-        if !self.fx_keep_across_tracks && self.has_active_fx() {
-            self.fx_speed = 1.0;
-            self.fx_pitch_st = 0.0;
-            self.fx_reverb = false;
-            self.sync_audio_fx();
-        }
-        if let Some(url) = &track.cover_url {
-            self.ensure_image_loaded(url, true, cx);
-        }
-
-        self.close_listening(&track.id, cx);
-        // Update local deduplicated Recently Played immediately
-        self.recent_tracks.retain(|t| t.id != track.id);
-        self.recent_tracks.insert(0, track.clone());
-
-        self.play_request_id = self.play_request_id.wrapping_add(1);
+        self.mixing_reset();
+        self.audio.stop();
+        let track = self.turn_to(track, cx);
+        self.is_playing = false;
+        self.sync_system_media();
         let req_id = self.play_request_id;
         let track_id = track.id.clone();
-        let cached_vid = self
-            .video_id_cache
-            .get(&track_id)
-            .cloned()
-            .or_else(|| track_id.strip_prefix("yt:").map(String::from));
+        let cached_vid = self.known_video(&track_id);
         let quality = self.settings_audio_quality.clone();
         let volume = if self.muted { 0.0 } else { self.volume };
 
-        self.audio.stop();
-        self.current_track = Some(track.clone());
-        self.audio_loading = true;
-        self.is_playing = false;
-        self.position_ms = 0;
-        self.display_pos_ms = 0.0;
-        self.lyrics_scroll_init = false;
-        self.lyrics_manual_offset = 0.0;
-        self.lyrics_last_scroll = None;
-        self.lyrics_line_focus.clear();
-        self.lyrics_wave_line = None;
-        self.lyrics_wave_pos = -3.0;
-        self.last_tick = Instant::now();
-        self.current_lyrics = None;
-        self.lyrics_error = None;
-        self.sync_system_media();
-        self.fetch_lyrics_for(&track, cx);
-        cx.notify();
-
         let track_for_yt = track.clone();
         let token_for_fallback = self.token.clone();
-        let tid_for_fallback = track_id.clone();
         let task = cx.background_executor().spawn(async move {
-            // Tier 0: Check if the Loom backend has a manually uploaded MP3/M4A override for this track
-            if let Some(override_bytes) =
-                api::fetch_audio_override(&token_for_fallback, &track_for_yt)
-            {
-                return Ok::<_, String>((
-                    String::new(),
-                    track_for_yt.duration_ms,
-                    false,
-                    override_bytes,
-                    Vec::new(),
-                ));
-            }
-            match youtube::resolve_track_audio_with_fallback(&track_for_yt, cached_vid, &quality) {
-                Ok((vid, resolved, bytes, resolved_artists)) => Ok::<_, String>((
-                    vid,
-                    resolved.duration_ms,
-                    resolved.is_partial_preview,
-                    bytes,
-                    resolved_artists,
-                )),
-                Err(yt_err) => {
-                    if !tid_for_fallback.starts_with("yt:") {
-                        if let Ok(srv) = api::resolve_track_stream(
-                            &token_for_fallback,
-                            &tid_for_fallback,
-                            &quality,
-                        ) {
-                            if let Ok(srv_bytes) =
-                                youtube::download_direct_url(&srv.url, srv.headers.as_ref())
-                            {
-                                return Ok::<_, String>((
-                                    String::new(),
-                                    0,
-                                    false,
-                                    srv_bytes,
-                                    Vec::new(),
-                                ));
-                            }
-                        }
-                    }
-                    Err(yt_err)
-                }
-            }
+            let loaded = audio_cache::load(&token_for_fallback, &track_for_yt, cached_vid, &quality)?;
+            audio_cache::mark_playing(&track_for_yt.id);
+            Ok::<_, String>((loaded.video_id, loaded.duration_ms, loaded.partial, loaded.bytes, loaded.artists))
         });
-
-        let token_for_history = self.token.clone();
-        let track_for_history = track;
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -757,30 +683,13 @@ impl HomeView {
                         }
                         view.audio.load_and_play(bytes, volume);
                         view.is_playing = true;
-                        let resume_ms = view.pending_seek_after_load_ms.take().unwrap_or(0);
-                        if resume_ms > 1200 {
+                        let resume_ms = view.pending_seek_after_load_ms.take().filter(|ms| *ms > 1200).unwrap_or(0);
+                        if resume_ms > 0 {
                             view.audio.seek(resume_ms);
-                            view.position_ms = resume_ms;
-                            view.display_pos_ms = resume_ms as f64;
-                        } else {
-                            view.position_ms = 0;
-                            view.display_pos_ms = 0.0;
                         }
-                        view.last_tick = Instant::now();
-                        view.sync_system_media();
-                        view.broadcast_connect_state();
-
-                        if !track_for_history.id.starts_with("yt:") {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    api::record_history(
-                                        &token_for_history,
-                                        &track_for_history,
-                                        15_000,
-                                    );
-                                })
-                                .detach();
-                        }
+                        view.position_ms = resume_ms;
+                        view.display_pos_ms = resume_ms as f64;
+                        view.track_started(track, cx);
                     }
                     Err(e) => {
                         view.is_playing = false;
@@ -790,9 +699,96 @@ impl HomeView {
                             view.yt_skip_prompt_rev = view.yt_skip_prompt_rev.wrapping_add(1);
                         }
                         view.show_toast(e, true, cx);
+                        view.skip_unavailable(req_id, cx);
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Makes a song the current one everywhere in the app, without touching the sound.
+    pub(super) fn turn_to(&mut self, mut track: ApiTrack, cx: &mut Context<Self>) -> ApiTrack {
+        // Immediately split combined artist strings / extract "(feat. ...)" from title or cache
+        let parsed = youtube::extract_feat_artists(&track.title, &track.artists);
+        if parsed.len() > track.artists.len() {
+            track.artists = parsed;
+        }
+        if let Some(cached_artists) = self.resolved_artists_cache.get(&track.id) {
+            if cached_artists.len() > track.artists.len() {
+                track.artists = cached_artists.clone();
+            }
+        }
+        if !self.fx_keep_across_tracks && self.has_active_fx() {
+            self.fx_speed = 1.0;
+            self.fx_pitch_st = 0.0;
+            self.fx_reverb = false;
+            self.sync_audio_fx();
+        }
+        if let Some(url) = &track.cover_url {
+            self.ensure_image_loaded(url, true, cx);
+        }
+
+        self.close_listening(&track.id, cx);
+        // Update local deduplicated Recently Played immediately
+        self.recent_tracks.retain(|t| t.id != track.id);
+        self.recent_tracks.insert(0, track.clone());
+
+        self.play_request_id = self.play_request_id.wrapping_add(1);
+        self.current_track = Some(track.clone());
+        self.audio_loading = !audio_cache::contains(&track.id);
+        self.position_ms = 0;
+        self.display_pos_ms = 0.0;
+        self.lyrics_scroll_init = false;
+        self.lyrics_manual_offset = 0.0;
+        self.lyrics_last_scroll = None;
+        self.lyrics_line_focus.clear();
+        self.lyrics_wave_line = None;
+        self.lyrics_wave_pos = -3.0;
+        self.last_tick = Instant::now();
+        self.current_lyrics = None;
+        self.lyrics_error = None;
+        self.fetch_lyrics_for(&track, cx);
+        cx.notify();
+        track
+    }
+
+    /// A new queue has no known origin, unless it is the one already there.
+    fn take_queue(&mut self, queue: Vec<ApiTrack>) {
+        if !queue.iter().map(|t| &t.id).eq(self.queue.iter().map(|t| &t.id)) {
+            self.mixing.source = None;
+        }
+        self.queue = queue;
+    }
+
+    /// The sound of a song has started.
+    pub(super) fn track_started(&mut self, track: ApiTrack, cx: &mut Context<Self>) {
+        self.failed_in_a_row = 0;
+        self.sync_cached(cx);
+        self.load_next_ahead(cx);
+        self.save_home(cx);
+        self.last_tick = Instant::now();
+        self.sync_system_media();
+        self.broadcast_connect_state();
+        if !track.id.starts_with("yt:") {
+            let token = self.token.clone();
+            cx.background_executor().spawn(async move { api::record_history(&token, &track, 15_000) }).detach();
+        }
+    }
+
+    /// One missing song must not stop the music. Three in a row mean the connection is down.
+    fn skip_unavailable(&mut self, req_id: u64, cx: &mut Context<Self>) {
+        self.failed_in_a_row += 1;
+        if self.failed_in_a_row > 3 || self.queue.len() < 2 || self.repeat {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.play_request_id == req_id {
+                    view.play_next(cx);
+                }
             });
         })
         .detach();
@@ -958,32 +954,31 @@ impl HomeView {
         .detach();
     }
 
+    /// The song that follows. With shuffle on, the draw holds until the current song changes.
+    pub(super) fn next_track(&mut self) -> Option<ApiTrack> {
+        let n = self.queue.len();
+        let cur = self.current_track.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        let at = self.queue.iter().position(|t| t.id == cur);
+        if !self.shuffle || n < 2 {
+            return self.queue.get(at.map_or(0, |i| (i + 1) % n.max(1))).cloned();
+        }
+        if let Some((after, next)) = &self.shuffle_next {
+            if *after == cur && self.queue.iter().any(|t| t.id == next.id) {
+                return Some(next.clone());
+            }
+        }
+        let salt = self.last_tick.elapsed().subsec_nanos() as usize;
+        let next = self.queue[(at.unwrap_or(0) + 1 + salt % (n - 1)) % n].clone();
+        self.shuffle_next = Some((cur, next.clone()));
+        Some(next)
+    }
+
     pub(super) fn play_next(&mut self, cx: &mut Context<Self>) {
         if let Some(target_id) = self.remote_target_id.clone() {
             self.send_connect_command(&target_id, "next", serde_json::json!({}));
             return;
         }
-        if self.queue.is_empty() {
-            return;
-        }
-        let next_idx = if self.shuffle && self.queue.len() > 1 {
-            let cur_idx = self
-                .current_track
-                .as_ref()
-                .and_then(|c| self.queue.iter().position(|t| t.id == c.id))
-                .unwrap_or(0);
-            let salt = self.last_tick.elapsed().subsec_nanos() as usize;
-            (cur_idx + 1 + (salt % (self.queue.len() - 1))) % self.queue.len()
-        } else if let Some(cur) = &self.current_track {
-            self.queue
-                .iter()
-                .position(|t| t.id == cur.id)
-                .map(|i| (i + 1) % self.queue.len())
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let next = self.queue[next_idx].clone();
+        let Some(next) = self.next_track() else { return };
         self.play_track(next, None, cx);
         self.extend_queue(cx);
     }
@@ -1054,6 +1049,11 @@ impl HomeView {
         if was_liked {
             self.liked_ids.remove(&track.id);
             self.liked_tracks.retain(|t| t.id != track.id);
+            // Liked again, it comes back at the top.
+            if self.mixing.settings.liked_order.contains(&track.id) {
+                self.mixing.settings.liked_order.retain(|id| *id != track.id);
+                self.save_mixing(cx);
+            }
             let tid = track.id.clone();
             cx.background_executor()
                 .spawn(async move {

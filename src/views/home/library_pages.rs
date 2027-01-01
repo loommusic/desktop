@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::accent_washed_rgb;
 use crate::theme::{ACCENT_INK, current_accent_rgb};
 
 impl HomeView {
@@ -403,6 +404,40 @@ impl HomeView {
                                 ),
                         )
                     })
+                    .when(self.library_filter == LibraryFilter::All, |d| {
+                        d.child(
+                            div()
+                                .id("lib-list-cached")
+                                .h(px(64.0))
+                                .px(px(12.0))
+                                .rounded(px(12.0))
+                                .hover(|s| s.bg(color(BG_ALABASTER)))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(14.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _ev, _win, cx| {
+                                    this.navigate(Page::CachedSongs, cx);
+                                }))
+                                .child(self.render_cached_art(46.0, 8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(14.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child("Cached Songs"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(color(TEXT_MUTED))
+                                        .child(format!("{} tracks", self.cached_tracks.len())),
+                                ),
+                        )
+                    })
                     .when(show_playlists, |d| {
                         d.children(self.playlists.iter().enumerate().map(|(i, pl)| {
                             let pid = pl.id.clone();
@@ -517,26 +552,6 @@ impl HomeView {
                     .flex()
                     .flex_row()
                     .gap(px(18.0))
-                    .when_some(self.playlists.first(), |d, pl| {
-                        let pid = pl.id.clone();
-                        let vis = if pl.is_public { "public" } else { "private" };
-                        let sub = match self.playlist_counts.get(&pl.id) {
-                            Some(c) => format!("{}, {vis}", count(*c)),
-                            None => format!("Playlist, {vis}"),
-                        };
-                        d.child(
-                            card(
-                                "lib-feature-pl",
-                                self.render_playlist_art(pl, art, 14.0).into_any_element(),
-                                pl.name.clone(),
-                                sub,
-                            )
-                            .bg(color(BG_ALABASTER))
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.open_playlist(pid.clone(), cx);
-                            })),
-                        )
-                    })
                     .child(
                         card(
                             "lib-feature-liked",
@@ -550,9 +565,23 @@ impl HomeView {
                         )
                         .bg(color(BRAND_TINT))
                         .on_click(cx.listener(|this, _ev, _win, cx| this.navigate(Page::LikedSongs, cx))),
+                    )
+                    .child(
+                        card(
+                            "lib-feature-cached",
+                            self.render_cached_art(art, 14.0).into_any_element(),
+                            "Cached Songs".into(),
+                            if self.cached_tracks.is_empty() {
+                                "Songs you play are kept here and start at once.".into()
+                            } else {
+                                format!("{}, ready offline", count(self.cached_tracks.len()))
+                            },
+                        )
+                        .bg(color(BG_ALABASTER))
+                        .on_click(cx.listener(|this, _ev, _win, cx| this.navigate(Page::CachedSongs, cx))),
                     ),
             )
-            .when(self.playlists.len() > 1, |d| {
+            .when(!self.playlists.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -560,7 +589,7 @@ impl HomeView {
                         .gap(px(16.0))
                         .child(self.render_section_heading("All", "playlists"))
                         .child(div().flex().flex_row().flex_wrap().gap(px(20.0)).children(
-                            self.playlists.iter().enumerate().skip(1).map(|(i, pl)| {
+                            self.playlists.iter().enumerate().map(|(i, pl)| {
                                 let pid = pl.id.clone();
                                 let sub = match self.playlist_counts.get(&pl.id) {
                                     Some(c) => count(*c),
@@ -687,9 +716,8 @@ impl HomeView {
     // ─── Page 4: Liked Songs Dedicated Page (Full-Width Responsive!) ────────────
 
     pub(super) fn render_liked_songs_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let queue = self.liked_tracks.clone();
-        let n = queue.len();
-        let rows = queue.iter().cloned().map(|t| (t, None)).collect();
+        let n = self.liked_tracks.len();
+        let rows = self.liked_tracks.iter().cloned().map(|t| (t, None)).collect();
         let actions = div()
             .flex()
             .flex_row()
@@ -699,7 +727,7 @@ impl HomeView {
                     .on_click(cx.listener(|this, _ev, _win, cx| {
                         if let Some(first) = this.liked_tracks.first().cloned() {
                             this.shuffle = false;
-                            this.play_track(first, Some(this.liked_tracks.clone()), cx);
+                            this.play_from(Some("liked".into()), first, this.liked_tracks.clone(), cx);
                         }
                     })),
             )
@@ -707,12 +735,30 @@ impl HomeView {
                 self.render_icon_btn("liked-shuffle-all", "icons/shuffle.svg", "Shuffle")
                     .on_click(cx.listener(|this, _ev, _win, cx| {
                         this.play_shuffled(this.liked_tracks.clone(), cx);
+                        this.mixing.source = Some("liked".into());
                     })),
-            );
+            )
+            .child(self.render_mix_toggle("liked".into())(cx))
+            .when(n > 2, |d| d.child(self.render_sort_button("liked".into(), cx)));
+        let moved = !self.mixing.settings.liked_order.is_empty();
         let meta = div()
+            .flex()
+            .flex_row()
             .text_size(px(14.0))
             .text_color(color(TEXT_SECONDARY))
-            .child(format!("{n} saved track{}", if n == 1 { "" } else { "s" }))
+            .child(format!("{n} saved track{}{}", if n == 1 { "" } else { "s" }, if moved { ", in your own order." } else { "" }))
+            .when(moved, |d| {
+                d.child(
+                    div()
+                        .id("liked-newest")
+                        .ml(px(5.0))
+                        .cursor_pointer()
+                        .underline()
+                        .hover(|s| s.text_color(color(ACCENT_INK)))
+                        .on_click(cx.listener(|this, _ev, _win, cx| this.newest_liked_first(cx)))
+                        .child("Newest first"),
+                )
+            })
             .into_any_element();
         div()
             .w_full()
@@ -728,8 +774,57 @@ impl HomeView {
                 "liked",
                 actions,
                 rows,
-                queue,
                 "Right-click any track or tap the heart in the player to save it here.",
+                cx,
+            ))
+    }
+
+    pub(super) fn render_cached_songs_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.cached_tracks.len();
+        let rows = self.cached_tracks.iter().cloned().map(|t| (t, None)).collect();
+        let actions = div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(
+                self.render_primary_btn("cached-play-all", "Play all", Some("icons/play.svg"))
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        if let Some(first) = this.cached_tracks.first().cloned() {
+                            this.shuffle = false;
+                            this.play_track(first, Some(this.cached_tracks.clone()), cx);
+                        }
+                    })),
+            )
+            .child(
+                self.render_icon_btn("cached-shuffle-all", "icons/shuffle.svg", "Shuffle")
+                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                        this.play_shuffled(this.cached_tracks.clone(), cx);
+                    })),
+            );
+        let meta = div()
+            .text_size(px(14.0))
+            .text_color(color(TEXT_SECONDARY))
+            .child(format!(
+                "{n} track{} on this computer, {}. They start at once, even offline.",
+                if n == 1 { "" } else { "s" },
+                audio_cache::format_size(self.cached_bytes)
+            ))
+            .into_any_element();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.render_collection_header(
+                self.render_cached_art(196.0, 12.0),
+                [accent_washed_rgb(); 4],
+                "Cached Songs".into(),
+                meta,
+            ))
+            .child(self.render_collection_body(
+                "cached",
+                actions,
+                rows,
+                "Songs you play are kept here, and start at once the next time.",
                 cx,
             ))
     }
@@ -740,7 +835,6 @@ impl HomeView {
         id: &'static str,
         actions: gpui::Div,
         rows: Vec<(ApiTrack, Option<String>)>,
-        queue: Vec<ApiTrack>,
         empty: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -757,6 +851,18 @@ impl HomeView {
                     || t.album.as_deref().is_some_and(|a| a.to_lowercase().contains(&needle))
             })
             .collect();
+        let owner = self.mix_source_of(id).filter(|_| had_rows);
+        let source = owner.clone().filter(|s| self.mixing.settings.source(s).on);
+        // Songs are moved among all the others, not among a few found ones.
+        let movable = owner.as_ref().filter(|_| needle.is_empty());
+        let (count, linked) = (shown.len(), source.is_some());
+        let spot = movable.and_then(|_| self.drag_spot(cx));
+        // Transitions only make sense between songs that do follow each other.
+        let links = source.as_ref().filter(|_| needle.is_empty());
+        let after: Vec<Option<ApiTrack>> = match links {
+            Some(_) => shown.iter().skip(1).map(|(_, (t, _))| Some(t.clone())).chain([None]).collect(),
+            None => vec![None; shown.len()],
+        };
         div()
             .px(px(self.page_pad_x()))
             .pt(px(22.0))
@@ -773,6 +879,8 @@ impl HomeView {
                     .child(actions)
                     .when(had_rows, |d| d.child(self.render_playlist_filter())),
             )
+            .when_some(source.as_ref(), |d, s| d.child(self.render_mix_strip(s, cx)))
+            .children(owner.as_ref().and_then(|s| self.render_sort_strip(s, cx)))
             .child(if shown.is_empty() {
                 div()
                     .p(px(28.0))
@@ -793,16 +901,35 @@ impl HomeView {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .when(movable.is_some(), |d| {
+                        d.on_drag_move(cx.listener(move |this, ev, _win, cx| this.drag_over_list(ev, count, linked, cx)))
+                            .on_drop(cx.listener(|this, song, _win, cx| this.drop_song(song, cx)))
+                    })
                     .children(
                         shown
                             .into_iter()
                             .enumerate()
-                            .map(|(rank, (i, (t, item)))| {
-                                motion::rise(
-                                    format!("{id}-{i}"),
-                                    rank,
-                                    self.render_track_row(id, i, t, queue.clone(), item, cx),
-                                )
+                            .zip(after)
+                            .map(|((rank, (i, (t, item))), next)| {
+                                let link = links
+                                    .zip(next)
+                                    .map(|(s, next)| self.render_mix_link(s, i, &t, &next, cx));
+                                let dragged = movable.map(|s| self.dragged_song(s, i, &t));
+                                let row = self
+                                    .render_track_row(id, i, t, Vec::new(), item, cx)
+                                    .when_some(dragged, |row, song| row.on_drag(song, Self::drag_card))
+                                    .when(spot.is_some_and(|(from, _)| from == i), |row| row.opacity(0.35));
+                                // Where the dragged song would land, unless it is where it was.
+                                let line = spot.filter(|(from, to)| *to != *from && *to != from + 1).and_then(|(_, to)| {
+                                    let line = div().absolute().left(px(8.0)).right(px(8.0)).h(px(3.0)).rounded_full().bg(color(BRAND_PRIMARY));
+                                    match to {
+                                        _ if to == i => Some(line.top(px(-2.5))),
+                                        _ if to == count && i + 1 == count => Some(line.bottom(px(-2.5))),
+                                        _ => None,
+                                    }
+                                });
+                                let cell = div().relative().flex().flex_col().child(row).children(link).children(line);
+                                motion::rise(format!("{id}-{i}"), rank, cell)
                             }),
                     )
             })
@@ -837,7 +964,8 @@ impl HomeView {
             .collect();
         let n = queue.len();
         let urls = self.playlist_covers.get(&pl.id).cloned().unwrap_or_default();
-        let (q_play, q_shuf, q_add, pid_del) = (queue.clone(), queue.clone(), queue.clone(), pl.id.clone());
+        let (q_play, q_shuf, q_add, pid_del) = (queue.clone(), queue.clone(), queue, pl.id.clone());
+        let (src_play, src_shuf) = (pl.id.clone(), pl.id.clone());
 
         let meta = div()
             .flex()
@@ -885,7 +1013,7 @@ impl HomeView {
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                         if let Some(first) = q_play.first().cloned() {
                             this.shuffle = false;
-                            this.play_track(first, Some(q_play.clone()), cx);
+                            this.play_from(Some(src_play.clone()), first, q_play.clone(), cx);
                         }
                     })),
             )
@@ -893,8 +1021,11 @@ impl HomeView {
                 self.render_icon_btn("pl-shuffle-all", "icons/shuffle.svg", "Shuffle")
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                         this.play_shuffled(q_shuf.clone(), cx);
+                        this.mixing.source = Some(src_shuf.clone());
                     })),
             )
+            .child(self.render_mix_toggle(pl.id.clone())(cx))
+            .when(n > 2, |d| d.child(self.render_sort_button(pl.id.clone(), cx)))
             .child(
                 self.render_icon_btn("pl-queue-all", "icons/list-plus.svg", "Add to queue")
                     .on_click(cx.listener(move |this, _ev, _win, cx| {
@@ -926,7 +1057,6 @@ impl HomeView {
                 "pl-item",
                 actions,
                 rows,
-                queue,
                 "This playlist is empty. Right-click any track to add it here.",
                 cx,
             ))
@@ -956,6 +1086,12 @@ impl HomeView {
                             .text_size(px(13.5))
                             .text_color(color(TEXT_SECONDARY))
                             .child("Paste a public link from Spotify, Deezer, YouTube, SoundCloud, Apple Music, or Liner."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(color(TEXT_SECONDARY))
+                            .child("Spotify playlist over 100 tracks? Open it in Spotify, press Ctrl+A then Ctrl+C, and paste here."),
                     ),
             )
             .child(

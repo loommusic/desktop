@@ -21,6 +21,10 @@ webpki-roots = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 
+[dev-dependencies]
+# The tests make their own WAV files.
+symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm"] }
+
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"

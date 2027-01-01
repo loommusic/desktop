@@ -28,11 +28,11 @@ impl Render for Tip {
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(8.0))
-            .bg(color(TEXT_PRIMARY))
+            .bg(crate::theme::toast_colors().0)
             .font_family(FONT_UI)
             .text_size(px(12.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(color(BG_WHITE))
+            .text_color(crate::theme::toast_colors().1)
             .child(self.0)
     }
 }
@@ -205,6 +205,16 @@ impl HomeView {
                                         this.navigate(Page::LikedSongs, cx);
                                     }))
                                     .child(self.render_liked_art(48.0, 10.0)),
+                            )
+                            .child(
+                                ring(visible == Page::CachedSongs)
+                                    .id("rail-cached")
+                                    .cursor_pointer()
+                                    .tooltip(|_win, cx| cx.new(|_| Tip("Cached Songs")).into())
+                                    .on_click(cx.listener(|this, _ev, _win, cx| {
+                                        this.navigate(Page::CachedSongs, cx);
+                                    }))
+                                    .child(self.render_cached_art(48.0, 10.0)),
                             )
                             .children(self.playlists.iter().enumerate().map(|(i, pl)| {
                                 let pid = pl.id.clone();

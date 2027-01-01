@@ -14,7 +14,9 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
+
+use crate::transitions::{self, Frame, Passage, RATE};
 
 /// Custom rodio::Source powered directly by Symphonia — handles YouTube's fragmented DASH M4A
 /// (`moof`/`mdat` AAC) cleanly without rodio 0.20's init-seek panic!
@@ -24,8 +26,9 @@ pub struct SymphoniaSource {
     track_id: u32,
     sample_buf: Vec<f32>,
     sample_idx: usize,
-    channels: u16,
-    sample_rate: u32,
+    pub channels: u16,
+    pub sample_rate: u32,
+    time_base: Option<TimeBase>,
 }
 
 /// Fast (<1ms) container duration probe so the downloader can reject truncated/preview streams
@@ -106,6 +109,7 @@ impl SymphoniaSource {
             .map(|c| c.count() as u16)
             .unwrap_or(2);
         let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+        let time_base = track.codec_params.time_base;
 
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
@@ -119,6 +123,7 @@ impl SymphoniaSource {
             sample_idx: 0,
             channels,
             sample_rate,
+            time_base,
         };
         // Pre-decode the first packet BEFORE handing to rodio so `channels()` and `sample_rate()`
         // reflect the true decoded stream spec rather than container header defaults!
@@ -188,56 +193,148 @@ impl SymphoniaSource {
     }
 }
 
-impl Iterator for SymphoniaSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl SymphoniaSource {
+    fn next_frame(&mut self) -> Option<Frame> {
         if self.sample_idx >= self.sample_buf.len() && !self.decode_next_packet() {
             return None;
         }
-        let s = self.sample_buf[self.sample_idx];
-        self.sample_idx += 1;
-        Some(s)
-    }
-}
-
-impl Source for SymphoniaSource {
-    fn current_frame_len(&self) -> Option<usize> {
-        None
+        let n = self.channels.max(1) as usize;
+        let l = self.sample_buf[self.sample_idx];
+        let r = if n > 1 { self.sample_buf.get(self.sample_idx + 1).copied().unwrap_or(l) } else { l };
+        self.sample_idx += n;
+        Some([l, r])
     }
 
-    fn channels(&self) -> u16 {
-        self.channels
-    }
-
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-
-    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        let secs = pos.as_secs();
-        let frac = pos.subsec_nanos() as f64 / 1_000_000_000.0;
-        let target = Time::new(secs, frac);
-        self.format
-            .seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time: target,
-                    track_id: Some(self.track_id),
-                },
-            )
-            .map_err(|_| rodio::source::SeekError::NotSupported {
-                underlying_source: "symphonia",
-            })?;
+    /// Goes to an exact frame. Containers only jump to a packet: the rest is decoded and dropped.
+    fn seek_frame(&mut self, frame: u64) -> Result<(), String> {
+        let rate = self.sample_rate.max(1) as u64;
+        // A little early: the first packet after a jump is not clean with AAC.
+        let early = frame.saturating_sub(4096);
+        let time = Time::new(early / rate, (early % rate) as f64 / rate as f64);
+        let to = self
+            .format
+            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
+            .map_err(|e| e.to_string())?;
         self.decoder.reset();
         self.sample_buf.clear();
         self.sample_idx = 0;
+        let landed = match self.time_base {
+            Some(tb) => {
+                let t = tb.calc_time(to.actual_ts);
+                t.seconds * rate + (t.frac * rate as f64).round() as u64
+            }
+            None => to.actual_ts,
+        };
+        for _ in landed..frame {
+            if self.next_frame().is_none() {
+                break;
+            }
+        }
         Ok(())
     }
+}
+
+/// A song read frame by frame at `RATE`, whatever its own rate.
+pub struct Deck {
+    src: SymphoniaSource,
+    /// Frames of the file for one frame out.
+    step: f64,
+    pos: f64,
+    /// Frame of the file held in `around[1]`.
+    base: i64,
+    around: [Frame; 4],
+    left: usize,
+}
+
+impl Deck {
+    pub fn open(bytes: Vec<u8>) -> Result<Self, String> {
+        let src = SymphoniaSource::from_bytes(bytes)?;
+        let step = src.sample_rate.max(8_000) as f64 / RATE as f64;
+        let mut deck = Self { src, step, pos: 0.0, base: 0, around: [[0.0; 2]; 4], left: 2 };
+        deck.prime();
+        Ok(deck)
+    }
+
+    fn prime(&mut self) {
+        self.left = 2;
+        if self.step != 1.0 {
+            for i in 1..4 {
+                self.around[i] = self.src.next_frame().unwrap_or([0.0; 2]);
+            }
+            self.around[0] = self.around[1];
+        }
+    }
+
+    pub fn next(&mut self) -> Option<Frame> {
+        if self.step == 1.0 {
+            return self.src.next_frame();
+        }
+        while (self.base as f64) < self.pos.floor() {
+            self.around.rotate_left(1);
+            self.around[3] = match self.src.next_frame() {
+                Some(f) => f,
+                None if self.left > 0 => {
+                    self.left -= 1;
+                    [0.0; 2]
+                }
+                None => return None,
+            };
+            self.base += 1;
+        }
+        let out = transitions::cubic(&self.around, 1.0 + self.pos - self.base as f64);
+        self.pos += self.step;
+        Some(out)
+    }
+
+    pub fn seek(&mut self, frame: u64) -> Result<(), String> {
+        self.pos = frame as f64 * self.step;
+        self.base = self.pos.floor() as i64;
+        self.src.seek_frame(self.base as u64)?;
+        self.prime();
+        Ok(())
+    }
+
+}
+
+/// Every frame of a song.
+pub fn decode(bytes: Vec<u8>) -> Result<Vec<Frame>, String> {
+    decode_part(bytes, 0, usize::MAX)
+}
+
+pub fn decode_part(bytes: Vec<u8>, from: u64, frames: usize) -> Result<Vec<Frame>, String> {
+    let mut deck = Deck::open(bytes)?;
+    if from > 0 {
+        deck.seek(from)?;
+    }
+    let mut pcm = Vec::with_capacity(frames.min(RATE as usize * 240));
+    while pcm.len() < frames {
+        match deck.next() {
+            Some(f) => pcm.push(f),
+            None => break,
+        }
+    }
+    Ok(pcm)
+}
+
+/// The passage towards the next song, ready to be read when `out` comes.
+pub struct NextMix {
+    /// Frame of the current song where the passage takes over.
+    pub out: u64,
+    pub passage: Passage,
+    /// The next song, standing at `passage.resume`.
+    pub deck: Deck,
+    pub bytes: Vec<u8>,
+}
+
+/// Where the player thread and the sound stream meet.
+#[derive(Default)]
+struct MixSlot {
+    incoming: std::sync::Mutex<Option<NextMix>>,
+    waiting: AtomicBool,
+    /// Counts the songs entered through a passage.
+    entered: AtomicU64,
+    /// The passage was dropped, by a jump in the song for example.
+    lost: AtomicBool,
 }
 
 // ─── Real-Time Studio Audio FX (Speed, Pitch Shift, Vinyl Link, Stereo Reverb) ──
@@ -652,17 +749,22 @@ impl StereoReverb {
 const GRAIN_LEN: usize = 2048;
 const GRAIN_HOP: usize = GRAIN_LEN / 2;
 
-/// Real-time stereo DSP wrapper around `SymphoniaSource`:
+/// Real-time stereo DSP wrapper around the song being played, and the passage to the next one:
 /// - Vinyl/Tape mode (`link_speed_pitch = true`): pure Catmull-Rom cubic resampling
 /// - Independent mode (`link_speed_pitch = false`): stereo-phase-locked dual-Hann OLA time+pitch processor
 /// - Click-free stereo Freeverb ambient reverb
 /// - Accurate source-timeline position reporting (keeps lyrics 100% synced at any speed!)
 pub struct FxSource {
-    inner: SymphoniaSource,
+    deck: Deck,
+    slot: Arc<MixSlot>,
+    /// Passage in use, and its first frame on the timeline of `read_pos`.
+    mix: Option<(u64, NextMix)>,
+    entered: bool,
+    /// Frame of the current song = frame of the timeline + this.
+    shift: i64,
     fx: Arc<AudioFxShared>,
     pos_ms_atomic: Arc<AtomicU64>,
     sample_rate: u32,
-    src_channels: u16,
     ring: VecDeque<(f32, f32)>,
     ring_base_frame: u64,
     inner_eof: bool,
@@ -682,9 +784,8 @@ pub struct FxSource {
 }
 
 impl FxSource {
-    fn new(inner: SymphoniaSource, fx: Arc<AudioFxShared>, pos_ms_atomic: Arc<AtomicU64>) -> Self {
-        let sample_rate = inner.sample_rate().max(22_050);
-        let src_channels = inner.channels().max(1);
+    fn new(deck: Deck, fx: Arc<AudioFxShared>, pos_ms_atomic: Arc<AtomicU64>, slot: Arc<MixSlot>) -> Self {
+        let sample_rate = RATE;
         let hann: Vec<f32> = (0..GRAIN_LEN)
             .map(|i| {
                 let t = (i as f32) / (GRAIN_LEN as f32);
@@ -693,11 +794,14 @@ impl FxSource {
             .collect();
 
         let mut s = Self {
-            inner,
+            deck,
+            slot,
+            mix: None,
+            entered: false,
+            shift: 0,
             fx,
             pos_ms_atomic,
             sample_rate,
-            src_channels,
             ring: VecDeque::with_capacity(16_384),
             ring_base_frame: 0,
             inner_eof: false,
@@ -717,21 +821,113 @@ impl FxSource {
     }
 
     fn pull_source_frame(&mut self) -> Option<(f32, f32)> {
-        if self.src_channels == 1 {
-            let s = self.inner.next()?;
-            Some((s, s))
-        } else {
-            let l = self.inner.next()?;
-            let r = self.inner.next().unwrap_or(l);
-            // Skip any extra surround channels if >2
-            for _ in 2..self.src_channels {
-                let _ = self.inner.next();
+        if let Some((from, mix)) = &mut self.mix {
+            let now = self.ring_base_frame + self.ring.len() as u64;
+            if now >= *from {
+                let i = (now - *from) as usize;
+                if let Some(f) = mix.passage.pcm.get(i) {
+                    return Some((f[0], f[1]));
+                }
+                let f = mix.deck.next()?;
+                return Some((f[0], f[1]));
             }
-            Some((l, r))
+        }
+        self.deck.next().map(|f| (f[0], f[1]))
+    }
+
+    /// Takes the passage prepared by the player thread, unless its time has gone by.
+    /// An empty slot means the passage is no longer wanted.
+    fn take_mix(&mut self) {
+        if !self.slot.waiting.load(Ordering::Acquire) {
+            return;
+        }
+        let now = self.ring_base_frame + self.ring.len() as u64;
+        if self.mix.as_ref().is_some_and(|(from, _)| now > *from) {
+            // Already being played: it goes to its end.
+            return;
+        }
+        let Ok(mut incoming) = self.slot.incoming.try_lock() else { return };
+        self.slot.waiting.store(false, Ordering::Release);
+        self.mix = None;
+        let Some(mix) = incoming.take() else { return };
+        let from = mix.out as i64 - self.shift;
+        if from >= now as i64 {
+            self.mix = Some((from as u64, mix));
+        } else {
+            self.slot.lost.store(true, Ordering::Release);
         }
     }
 
+    /// Frame of the song being listened to. Turns to the next song halfway through a passage.
+    fn song_frame(&mut self) -> f64 {
+        if let Some((from, mix)) = &self.mix {
+            let i = self.read_pos - *from as f64;
+            if i >= mix.passage.lead as f64 {
+                if !self.entered {
+                    self.entered = true;
+                    self.slot.entered.fetch_add(1, Ordering::AcqRel);
+                }
+                let len = mix.passage.pcm.len() as f64;
+                return if i < len { mix.passage.b_at(i) } else { mix.passage.resume as f64 + i - len };
+            }
+        }
+        self.read_pos + self.shift as f64
+    }
+
+    /// Well past the passage: the next song becomes the plain current one.
+    fn settle_mix(&mut self) {
+        let done = self.mix.as_ref().is_some_and(|(from, mix)| {
+            self.ring_base_frame > *from + mix.passage.pcm.len() as u64
+        });
+        if done {
+            if let Some((from, mix)) = self.mix.take() {
+                self.shift = mix.passage.resume as i64 - (from + mix.passage.pcm.len() as u64) as i64;
+                self.deck = mix.deck;
+                self.entered = false;
+            }
+        }
+    }
+
+    fn goto(&mut self, pos: Duration) -> Result<(), String> {
+        let mut target = (pos.as_secs_f64() * RATE as f64).round() as u64;
+        // Halfway through a passage, the position asked for is one of the next song.
+        if self.entered {
+            if let Some((_, mix)) = self.mix.take() {
+                self.deck = mix.deck;
+            }
+            self.entered = false;
+        } else if let Some((from, mix)) = &mut self.mix {
+            let out = (*from as i64 + self.shift) as u64;
+            *from = out;
+            if target >= out {
+                // Joins the passage on its way. What came after it in the song is not played.
+                target = target.min(out + mix.passage.pcm.len() as u64 - 1);
+            }
+        }
+        self.shift = 0;
+        if self.mix.as_ref().is_none_or(|(from, _)| target < *from) {
+            self.deck.seek(target)?;
+        }
+        self.ring.clear();
+        self.ring_base_frame = target;
+        self.inner_eof = false;
+        self.read_pos = target as f64;
+        self.grain_a_pos = target as f64;
+        self.grain_b_pos = target as f64;
+        self.grain_phase = 0;
+        self.ola_active = false;
+        self.pending_r = None;
+        self.tail_frames_left = 0;
+        self.eq.clear();
+        self.reverb.clear();
+        let at = self.song_frame();
+        self.pos_ms_atomic.store((at * 1000.0 / RATE as f64) as u64, Ordering::SeqCst);
+        self.fill_ring_to(GRAIN_LEN * 4);
+        Ok(())
+    }
+
     fn fill_ring_to(&mut self, target_frame_ahead: usize) {
+        self.take_mix();
         if self.inner_eof {
             return;
         }
@@ -881,9 +1077,10 @@ impl FxSource {
         };
 
         self.trim_ring();
+        self.settle_mix();
 
         // Update accurate source-timeline playback position for seekbar & 120fps Live Lyrics!
-        let pos_ms = ((self.read_pos.max(0.0) * 1000.0) / (self.sample_rate as f64)) as u64;
+        let pos_ms = ((self.song_frame().max(0.0) * 1000.0) / (self.sample_rate as f64)) as u64;
         self.pos_ms_atomic.store(pos_ms, Ordering::Relaxed);
 
         let (eq_l, eq_r) = if self.fx.eq_enabled() {
@@ -928,24 +1125,7 @@ impl Source for FxSource {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.inner.try_seek(pos)?;
-        let target_frame = (pos.as_secs_f64() * (self.sample_rate as f64)).round() as u64;
-        self.ring.clear();
-        self.ring_base_frame = target_frame;
-        self.inner_eof = false;
-        self.read_pos = target_frame as f64;
-        self.grain_a_pos = target_frame as f64;
-        self.grain_b_pos = target_frame as f64;
-        self.grain_phase = 0;
-        self.ola_active = false;
-        self.pending_r = None;
-        self.tail_frames_left = 0;
-        self.eq.clear();
-        self.reverb.clear();
-        self.pos_ms_atomic
-            .store(pos.as_millis() as u64, Ordering::SeqCst);
-        self.fill_ring_to(GRAIN_LEN * 4);
-        Ok(())
+        self.goto(pos).map_err(|_| rodio::source::SeekError::NotSupported { underlying_source: "deck" })
     }
 }
 
@@ -956,6 +1136,8 @@ enum AudioCmd {
     Seek(u64),
     SetVolume(f32),
     Stop,
+    /// Song that will be entered through the passage waiting in the slot.
+    Next(Vec<u8>),
 }
 
 #[derive(Clone)]
@@ -967,6 +1149,7 @@ pub struct AudioEngine {
     has_track: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     fx: Arc<AudioFxShared>,
+    slot: Arc<MixSlot>,
 }
 
 fn current_default_output_name() -> Option<String> {
@@ -983,10 +1166,11 @@ fn spawn_sink_for_bytes(
     should_play: bool,
     fx: &Arc<AudioFxShared>,
     pos_c: &Arc<AtomicU64>,
+    slot: &Arc<MixSlot>,
 ) -> Option<Sink> {
-    let source = SymphoniaSource::from_bytes(bytes.to_vec()).ok()?;
+    let source = Deck::open(bytes.to_vec()).ok()?;
     let new_sink = Sink::try_new(handle).ok()?;
-    let mut fx_source = FxSource::new(source, Arc::clone(fx), Arc::clone(pos_c));
+    let mut fx_source = FxSource::new(source, Arc::clone(fx), Arc::clone(pos_c), Arc::clone(slot));
     if start_ms > 0 {
         let _ = fx_source.try_seek(Duration::from_millis(start_ms));
     }
@@ -1008,12 +1192,14 @@ impl AudioEngine {
         let has_track = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let fx = Arc::new(AudioFxShared::new());
+        let slot = Arc::new(MixSlot::default());
 
         let pos_c = Arc::clone(&position_ms);
         let playing_c = Arc::clone(&is_playing);
         let has_c = Arc::clone(&has_track);
         let fin_c = Arc::clone(&finished);
         let fx_c = Arc::clone(&fx);
+        let slot_c = Arc::clone(&slot);
 
         thread::Builder::new()
             .name("loom-audio".into())
@@ -1023,6 +1209,8 @@ impl AudioEngine {
                 let mut active_device_name = current_default_output_name();
                 let mut sink: Option<Sink> = None;
                 let mut current_bytes: Option<Vec<u8>> = None;
+                let mut next_bytes: Option<Vec<u8>> = None;
+                let mut entered = 0u64;
                 let mut current_volume: f32 = 0.85;
                 let mut last_device_check = Instant::now();
 
@@ -1035,6 +1223,8 @@ impl AudioEngine {
                                 }
                                 fin_c.store(false, Ordering::SeqCst);
                                 pos_c.store(0, Ordering::SeqCst);
+                                next_bytes = None;
+                                entered = slot_c.entered.load(Ordering::Acquire);
                                 current_volume = volume.clamp(0.0, 1.5);
 
                                 // Always pick up the latest Windows default output device on new track
@@ -1054,6 +1244,7 @@ impl AudioEngine {
                                         true,
                                         &fx_c,
                                         &pos_c,
+                                        &slot_c,
                                     ) {
                                         current_bytes = Some(bytes);
                                         has_c.store(true, Ordering::SeqCst);
@@ -1094,7 +1285,9 @@ impl AudioEngine {
                                     s.set_volume(current_volume);
                                 }
                             }
+                            AudioCmd::Next(bytes) => next_bytes = Some(bytes),
                             AudioCmd::Stop => {
+                                next_bytes = None;
                                 if let Some(old) = sink.take() {
                                     old.stop();
                                 }
@@ -1104,6 +1297,14 @@ impl AudioEngine {
                                 pos_c.store(0, Ordering::SeqCst);
                                 fin_c.store(false, Ordering::SeqCst);
                             }
+                        }
+                    }
+
+                    let now = slot_c.entered.load(Ordering::Acquire);
+                    if now != entered {
+                        entered = now;
+                        if next_bytes.is_some() {
+                            current_bytes = next_bytes.take();
                         }
                     }
 
@@ -1121,6 +1322,7 @@ impl AudioEngine {
                                 old.stop();
                             }
                             stream_pair = None;
+                            slot_c.lost.store(true, Ordering::Release);
 
                             if let Ok((new_stream, new_handle)) = OutputStream::try_default() {
                                 active_device_name = latest_dev;
@@ -1134,6 +1336,7 @@ impl AudioEngine {
                                             was_playing,
                                             &fx_c,
                                             &pos_c,
+                                            &slot_c,
                                         ) {
                                             sink = Some(new_sink);
                                             has_c.store(true, Ordering::SeqCst);
@@ -1171,6 +1374,7 @@ impl AudioEngine {
             has_track,
             finished,
             fx,
+            slot,
         }
     }
 
@@ -1194,7 +1398,42 @@ impl AudioEngine {
         }
     }
 
+    /// Hands over the passage to the next song.
+    pub fn set_next(&self, mix: NextMix) {
+        let _ = self.tx.send(AudioCmd::Next(mix.bytes.clone()));
+        self.slot.lost.store(false, Ordering::Release);
+        if let Ok(mut incoming) = self.slot.incoming.lock() {
+            *incoming = Some(mix);
+            self.slot.waiting.store(true, Ordering::Release);
+        }
+    }
+
+    /// Number of songs entered through a passage so far.
+    pub fn entered(&self) -> u64 {
+        self.slot.entered.load(Ordering::Acquire)
+    }
+
+    pub fn take_lost(&self) -> bool {
+        self.slot.lost.swap(false, Ordering::AcqRel)
+    }
+
+    /// The passage is no longer wanted. One already being heard goes to its end.
+    pub fn cancel_next(&self) {
+        if let Ok(mut incoming) = self.slot.incoming.lock() {
+            *incoming = None;
+            self.slot.waiting.store(true, Ordering::Release);
+        }
+    }
+
+    fn drop_waiting(&self) {
+        if let Ok(mut incoming) = self.slot.incoming.lock() {
+            *incoming = None;
+            self.slot.waiting.store(false, Ordering::Release);
+        }
+    }
+
     pub fn load_and_play(&self, bytes: Vec<u8>, volume: f32) {
+        self.drop_waiting();
         // Synchronously reset position & has_track BEFORE sending async command so the 120fps
         // ticker NEVER reads a stale position from the previous track (fixes lyrics jumping to end!)
         self.has_track.store(false, Ordering::SeqCst);
@@ -1221,6 +1460,7 @@ impl AudioEngine {
     }
 
     pub fn stop(&self) {
+        self.drop_waiting();
         self.has_track.store(false, Ordering::SeqCst);
         self.is_playing.store(false, Ordering::SeqCst);
         self.position_ms.store(0, Ordering::SeqCst);
@@ -1238,5 +1478,175 @@ impl AudioEngine {
 
     pub fn take_finished(&self) -> bool {
         self.finished.swap(false, Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transitions::{Choice, Style, Voices, analyze, plan, render};
+
+    fn wav(rate: u32, secs: u32, hz: f32) -> Vec<u8> {
+        let n = rate * secs;
+        let mut w = Vec::new();
+        w.extend(b"RIFF");
+        w.extend((36 + n * 4).to_le_bytes());
+        w.extend(b"WAVEfmt ");
+        w.extend(16u32.to_le_bytes());
+        w.extend([1, 0, 2, 0]);
+        w.extend(rate.to_le_bytes());
+        w.extend((rate * 4).to_le_bytes());
+        w.extend([4, 0, 16, 0]);
+        w.extend(b"data");
+        w.extend((n * 4).to_le_bytes());
+        for i in 0..n {
+            let t = i as f32 / rate as f32;
+            // Louder and louder, so that no two places are alike.
+            let v = (std::f32::consts::TAU * hz * t).sin() * (0.1 + 0.4 * t / secs as f32);
+            let s = (v * 32767.0) as i16;
+            w.extend(s.to_le_bytes());
+            w.extend(s.to_le_bytes());
+        }
+        w
+    }
+
+    fn close(a: &[Frame], b: &[Frame], by: f32) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x[0] - y[0]).abs() < by && (x[1] - y[1]).abs() < by)
+    }
+
+    fn source(bytes: &[u8]) -> (FxSource, Arc<MixSlot>, Arc<AtomicU64>) {
+        let (slot, pos) = (Arc::new(MixSlot::default()), Arc::new(AtomicU64::new(0)));
+        let fx = Arc::new(AudioFxShared::new());
+        let deck = Deck::open(bytes.to_vec()).unwrap();
+        (FxSource::new(deck, fx, Arc::clone(&pos), Arc::clone(&slot)), slot, pos)
+    }
+
+    fn read(src: &mut FxSource, frames: usize) -> Vec<Frame> {
+        (0..frames).map_while(|_| Some([src.next()?, src.next()?])).collect()
+    }
+
+    fn put(slot: &MixSlot, a: &[Frame], b: &[Frame], bytes_b: &[u8]) -> (crate::transitions::Plan, Vec<Frame>, u64) {
+        let p = plan(&analyze(a), &analyze(b), Voices::default(), Choice { style: Style::Fade, bars: 2, ..Default::default() }).unwrap();
+        let passage = render(&a[p.out as usize..], &b[..p.b_frames(0)], &p, 0);
+        let (pcm, resume) = (passage.pcm.clone(), passage.resume);
+        let mut deck = Deck::open(bytes_b.to_vec()).unwrap();
+        deck.seek(resume).unwrap();
+        *slot.incoming.lock().unwrap() = Some(NextMix { out: p.out, passage, deck, bytes: bytes_b.to_vec() });
+        slot.waiting.store(true, Ordering::Release);
+        (p, pcm, resume)
+    }
+
+    #[test]
+    fn seeks_to_the_exact_frame() {
+        for rate in [44_100, 48_000] {
+            let bytes = wav(rate, 20, 330.0);
+            let all = decode(bytes.clone()).unwrap();
+            assert!((all.len() as i64 - 20 * RATE as i64).abs() < 4, "{}", all.len());
+            let mut deck = Deck::open(bytes).unwrap();
+            for at in [700_001usize, 3, 400_000] {
+                deck.seek(at as u64).unwrap();
+                let got: Vec<Frame> = (0..2000).filter_map(|_| deck.next()).collect();
+                assert!(close(&got, &all[at..at + 2000], 0.001), "{rate} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn plays_through_a_passage_without_a_seam() {
+        let (ba, bb) = (wav(44_100, 45, 220.0), wav(48_000, 50, 277.0));
+        let (a, b) = (decode(ba.clone()).unwrap(), decode(bb.clone()).unwrap());
+        let (mut src, slot, pos) = source(&ba);
+        let (p, pcm, resume) = put(&slot, &a, &b, &bb);
+        let out = p.out as usize;
+        let got = read(&mut src, out + pcm.len() + 100_000);
+        assert!(close(&got[1000..out], &a[1000..out], 0.002));
+        assert!(close(&got[out..out + pcm.len()], &pcm, 0.002));
+        let r = resume as usize;
+        assert!(close(&got[out + pcm.len()..], &b[r..r + 100_000], 0.004));
+        assert_eq!(slot.entered.load(Ordering::Acquire), 1);
+        let want = (r + 100_000) as f64 / RATE as f64 * 1000.0;
+        assert!((pos.load(Ordering::SeqCst) as f64 - want).abs() < 60.0, "{} {want}", pos.load(Ordering::SeqCst));
+        // From there on, the second song is an ordinary one.
+        src.goto(Duration::from_secs(5)).unwrap();
+        let back = read(&mut src, 3000);
+        let five = 5 * RATE as usize;
+        assert!(close(&back[1000..], &b[five + 1000..five + 3000], 0.004));
+        // And it ends where it should.
+        let rest = read(&mut src, 60 * RATE as usize).len();
+        assert!((rest as i64 - (45 * RATE as i64 - 3000)).abs() < RATE as i64, "{rest}");
+    }
+
+    #[test]
+    fn jumps_keep_or_join_the_passage_and_it_can_be_cancelled() {
+        let (ba, bb) = (wav(44_100, 45, 220.0), wav(44_100, 50, 277.0));
+        let (a, b) = (decode(ba.clone()).unwrap(), decode(bb.clone()).unwrap());
+        let (mut src, slot, _) = source(&ba);
+        let (p, pcm, _) = put(&slot, &a, &b, &bb);
+        read(&mut src, 1000);
+        // Near the end, then the passage still comes on time.
+        let before = p.out - RATE as u64;
+        src.goto(Duration::from_secs_f64(before as f64 / RATE as f64)).unwrap();
+        let got = read(&mut src, RATE as usize + 5000);
+        let n = RATE as usize;
+        assert!(close(&got[n + 1000..n + 5000], &pcm[1000..5000], 0.002));
+        assert_eq!(slot.entered.load(Ordering::Acquire), 0);
+        // Straight into it.
+        src.goto(Duration::from_secs_f64((p.out + 4410) as f64 / RATE as f64)).unwrap();
+        let got = read(&mut src, 3000);
+        assert!(close(&got[1000..], &pcm[4410 + 1000..4410 + 3000], 0.002));
+
+        let (mut src, slot, _) = source(&ba);
+        put(&slot, &a, &b, &bb);
+        read(&mut src, 1000);
+        assert!(src.mix.is_some());
+        *slot.incoming.lock().unwrap() = None;
+        slot.waiting.store(true, Ordering::Release);
+        let all = read(&mut src, 50 * RATE as usize);
+        assert!(src.mix.is_none());
+        assert!((all.len() as i64 + 1000 - a.len() as i64).abs() < RATE as i64, "{}", all.len());
+    }
+
+    /// LOOM_SONGS=folder cargo test real_songs -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_songs() {
+        let dir = std::env::var("LOOM_SONGS").unwrap();
+        let mut last: Option<(crate::transitions::Analysis, Vec<Frame>)> = None;
+        for e in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.metadata().unwrap().len() > 1_000_000).skip(std::env::var("SKIP").map_or(0, |s| s.parse().unwrap())).take(8) {
+            let bytes = std::fs::read(e.path()).unwrap();
+            let t = Instant::now();
+            let Ok(pcm) = decode(bytes.clone()) else { println!("unreadable"); continue };
+            let decoded = t.elapsed();
+            let an = analyze(&pcm);
+            let took = t.elapsed();
+            let mut deck = Deck::open(bytes).unwrap();
+            let mut worst = 0.0f32;
+            for at in [1_234_567usize, 50_001, 3_000_003] {
+                let t = Instant::now();
+                deck.seek(at as u64).unwrap();
+                let got: Vec<Frame> = (0..4000).filter_map(|_| deck.next()).collect();
+                worst = got.iter().zip(&pcm[at..]).map(|(x, y)| (x[0] - y[0]).abs()).fold(worst, f32::max);
+                assert!(t.elapsed().as_secs() < 2);
+            }
+            println!("{:>6.1}s bpm {:>6.2} steady {:.2}/{:.2} {} start {:.2} end {:.2} decode {:?} all {:?} seek error {:.5}",
+                pcm.len() as f64 / RATE as f64, an.bpm, an.steady_in, an.steady_out, an.camelot(), an.start, an.end, decoded, took, worst);
+            if let Some((pa, prev)) = &last {
+                let p = plan(pa, &an, Voices::default(), Choice::default());
+                if let Some(mut p) = p {
+                    crate::transitions::tighten(&prev[p.out as usize..], &pcm[..p.b_frames(0)], &mut p);
+                    let (out, len) = (p.out as usize, p.len as usize);
+                    let m = render(&prev[out..], &pcm[..p.b_frames(0)], &p, 0);
+                    let rms = |f: &[Frame]| (f.iter().map(|x| x[0] * x[0]).sum::<f32>() / f.len().max(1) as f32).sqrt();
+                    let sec = RATE as usize;
+                    let usual = rms(&prev[out - 8 * sec..out]).min(rms(&pcm[m.resume as usize..m.resume as usize + 8 * sec]));
+                    let levels: Vec<String> = m.pcm[..len].chunks(sec).map(|c| format!("{:.1}", rms(c) / usual)).collect();
+                    let b: Vec<Frame> = (0..len).map(|i| crate::transitions::cubic(&pcm, m.b_at(i as f64))).collect();
+                    let (lag, peak, _) = crate::transitions::beat_lag(&prev[out..out + len], &b, p.beat);
+                    println!("   {:?} {} bars ratio {:.3} out {:.1} in {:.2}  beats apart {:.0} ms ({:.2})  level {}",
+                        p.style, p.bars, p.ratio, out as f64 / RATE as f64, p.b_in, lag * 1000.0, peak, levels.join(" "));
+                }
+            }
+            last = Some((an, pcm));
+        }
     }
 }

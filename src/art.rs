@@ -44,7 +44,7 @@ fn bytes(name: &str) -> &'static [u8] {
         };
     }
     art!(
-        "hero", "band", "wrapped", "liked", "mix1", "mix2", "mix3", "mix4", "mix5", "g_rap", "g_pop",
+        "hero", "band", "wrapped", "liked", "saved", "mix1", "mix2", "mix3", "mix4", "mix5", "g_rap", "g_pop",
         "g_electronic", "g_rnb", "g_indie", "g_rock", "g_jazz", "g_classical", "g_chill", "g_focus",
     )
 }
@@ -83,7 +83,7 @@ pub fn woven(name: &'static str, w: f32, h: f32, tint: Tint) -> Arc<RenderImage>
         ((pw as f32 / fit).round() as u32).clamp(1, sw),
         ((ph as f32 / fit).round() as u32).clamp(1, sh),
     );
-    let centered = matches!(name, "liked" | "weave" | "band");
+    let centered = matches!(name, "liked" | "saved" | "weave" | "band");
     let x0 = if centered { (sw - cw) / 2 } else { sw - cw };
     let y0 = if name == "wrapped" { sh - ch } else { (sh - ch) / 2 };
     let mut im = imageops::crop_imm(src.as_ref(), x0, y0, cw, ch).to_image();

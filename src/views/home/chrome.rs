@@ -1,5 +1,6 @@
 use super::shell::raised;
 use super::*;
+use crate::theme::accent_deep_rgb;
 use crate::art::{Tint, woven};
 use crate::theme::{ACCENT_DISPLAY, ACCENT_INK, ON_ACCENT, current_accent_rgb};
 
@@ -136,6 +137,14 @@ impl HomeView {
             )
     }
 
+    pub(super) fn render_cached_art(&self, size_px: f32, radius_px: f32) -> gpui::Div {
+        div().size(px(size_px)).flex_shrink_0().child(
+            img(woven("saved", size_px, size_px, Tint::Over(accent_deep_rgb())))
+                .size(px(size_px))
+                .rounded(px(radius_px)),
+        )
+    }
+
     pub(super) fn render_user_avatar(&self, size_px: f32) -> gpui::Div {
         let cached = self
             .user
@@ -149,7 +158,7 @@ impl HomeView {
             .as_deref()
             .unwrap_or(&self.user.username)
             .chars()
-            .next()
+            .find(|c| c.is_alphanumeric())
             .unwrap_or('L')
             .to_uppercase()
             .to_string();
@@ -390,6 +399,8 @@ impl HomeView {
         };
         let cover_url = track.cover_url.clone();
 
+        let mixed = self.mix_source_of(id_prefix).is_some_and(|s| self.mixing.settings.source(&s).on);
+        let song_key = mixed.then(|| self.render_song_key(&track.id));
         let track_play = track.clone();
         let track_rclick = track.clone();
         let rem_rclick = removable_item_id.clone();
@@ -427,7 +438,11 @@ impl HomeView {
             )
             .on_click(cx.listener(move |this, _ev, _win, cx| {
                 this.close_context_menu(cx);
-                if queue.is_empty() {
+                // Long lists are looked up on click instead of being copied into each row.
+                if let Some(list) = this.list_of(id_prefix) {
+                    let source = this.mix_source_of(id_prefix);
+                    this.play_from(source, track_play.clone(), list, cx);
+                } else if queue.is_empty() {
                     this.play_track_with_similar_queue(track_play.clone(), cx);
                 } else {
                     this.play_track(track_play.clone(), Some(queue.clone()), cx);
@@ -487,6 +502,7 @@ impl HomeView {
                         cx,
                     )),
             )
+            .children(song_key)
             // Album Column (wide viewports)
             .when(wide && !album.is_empty(), |d| {
                 d.child(
@@ -1367,6 +1383,16 @@ impl HomeView {
                                 this.show_toast("Copied track info to clipboard", false, cx);
                             })),
                     )
+                    .when(audio_cache::contains(&t_report.id), |d| {
+                        let id = t_report.id.clone();
+                        d.child(menu_row("ctx-uncache", "icons/trash.svg", "Remove from Cached Songs", false).on_click(cx.listener(
+                            move |this, _ev, _win, cx| {
+                                this.close_context_menu(cx);
+                                audio_cache::remove(&id);
+                                this.sync_cached(cx);
+                            },
+                        )))
+                    })
                     // Report Wrong Audio
                     .child(
                         menu_row("ctx-report", "icons/music-notes.svg", "Report Wrong Audio", true)
